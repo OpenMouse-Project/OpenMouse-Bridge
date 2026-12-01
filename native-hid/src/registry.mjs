@@ -14,8 +14,24 @@
 import { DescribedDeviceAdapter } from "./hid-device-adapter.mjs";
 
 /** Receivers that stop answering while a sibling collection is read: only
- * the collection on this usage page is opened (see candidateDevices()). */
-const ONLY_USAGE_PAGE = { scyrox: 0xff02 };
+ * the collection on this usage page is opened (see candidateDevices()). A
+ * rule with a vendor id applies only to that brand's devices on it.
+ *
+ * Lamzu's Atlantis generation sits on CompX's 0x3554: a Maya behind its 4K
+ * receiver (0x3554:0xf510) answered 0 of 3 status reads on Windows with every
+ * vendor collection open and 3 of 3 with only 0xff02. Lamzu's 0x373e and
+ * 0x37b0 models talk through feature reports and are opened whole. */
+const ONLY_USAGE_PAGE = [
+  { brand: "scyrox", usagePage: 0xff02 },
+  { brand: "lamzu", vendorId: 0x3554, usagePage: 0xff02 },
+];
+
+/** The usage page to narrow `described` to for `driver`, if any. */
+export function onlyUsagePageFor(driver, described) {
+  const brand = brandKey(driver.brand);
+  return ONLY_USAGE_PAGE.find((rule) => rule.brand === brand && (rule.vendorId === undefined || rule.vendorId === described.vendorId))
+    ?.usagePage;
+}
 
 export async function loadRegistry() {
   const [{ DEVICE_DRIVERS }, { SUPPORTED_HID_FILTERS }] = await Promise.all([
@@ -88,7 +104,7 @@ export function registryPairs(drivers, devices, brand, { matchStatusBrand = fals
     const driver = driverFor(drivers, view(described));
     if (!driver) continue;
     if (!matchStatusBrand && brandKey(driver.brand) !== wanted) continue;
-    const device = new Adapter(described, { onlyUsagePage: ONLY_USAGE_PAGE[brandKey(driver.brand)] });
+    const device = new Adapter(described, { onlyUsagePage: onlyUsagePageFor(driver, described) });
     const client = driver.create(device);
     pairs.push({
       device,
