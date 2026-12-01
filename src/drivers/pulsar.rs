@@ -77,14 +77,14 @@ pub fn read_status() -> Result<Option<NativeStatus>> {
             return Ok(None);
         }
         Ok(Some(NativeStatus {
-            battery: NativeBattery {
+            battery: Some(NativeBattery {
                 percent,
                 charging: response[6] == 1,
                 // The report-8 battery query carries no model name; the HID
                 // product string discovery already read is the best
                 // available.
                 reported_name: None,
-            },
+            }),
             dpi,
             polling_rate_hz,
             // The report-8 protocol has no LightForce equivalent.
