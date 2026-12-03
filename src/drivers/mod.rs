@@ -32,6 +32,7 @@ mod native_hid;
 pub mod pulsar;
 mod registry;
 
+pub(crate) use bluetooth::BRAND as BLUETOOTH_BRAND;
 pub use native_hid::{NativeBattery, NativeStatus, spawn_button_listener};
 
 /// A mouse Bridge discovered by itself, by scanning the HID bus for vendor
