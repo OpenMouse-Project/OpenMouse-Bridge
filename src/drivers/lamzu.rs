@@ -157,11 +157,11 @@ pub(super) fn read_status() -> Result<Option<NativeStatus>> {
                     .find(|(id, _)| *id == interface.product_id)
                     .map(|(_, name)| (*name).to_owned());
                 return Ok(Some(NativeStatus {
-                    battery: NativeBattery {
+                    battery: Some(NativeBattery {
                         percent,
                         charging,
                         reported_name: name,
-                    },
+                    }),
                     dpi: None,
                     polling_rate_hz: None,
                     switch_mode: None,
