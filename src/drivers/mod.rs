@@ -19,6 +19,7 @@ use anyhow::Result;
 use crate::config::ApplicationProfile;
 
 pub(crate) mod automation;
+mod bluetooth;
 
 /// A native automation error with the parts that only mean Bridge has no driver
 /// for a mouse removed, or `None` if that was all it said.
@@ -31,6 +32,7 @@ mod native_hid;
 pub mod pulsar;
 mod registry;
 
+pub(crate) use bluetooth::BRAND as BLUETOOTH_BRAND;
 pub use native_hid::{NativeBattery, NativeStatus, spawn_button_listener};
 
 /// A mouse Bridge discovered by itself, by scanning the HID bus for vendor
@@ -154,14 +156,20 @@ fn discovered_brand(info: &hidapi::DeviceInfo) -> Option<&'static str> {
 /// device when it cannot be reached (no Node.js), come from Bridge's
 /// vendor-id table.
 pub fn detect_mice() -> Vec<DetectedMouse> {
-    let Some(devices) = registry::devices() else {
-        return detect_by_vendor();
+    let mut mice = match registry::devices() {
+        Some(devices) => {
+            let mut mice = mice_from_registry(devices);
+            // Discovery is additive: a mouse the registry does not claim (or
+            // whose descriptors could not be read) is still listed by vendor
+            // id, so it never vanishes from Bridge. Its battery read just
+            // fails softly.
+            backfill(&mut mice, detect_by_vendor());
+            mice
+        }
+        None => detect_by_vendor(),
     };
-    let mut mice = mice_from_registry(devices);
-    // Discovery is additive: a mouse the registry does not claim (or whose
-    // descriptors could not be read) is still listed by vendor id, so it
-    // never vanishes from Bridge. Its battery read just fails softly.
-    backfill(&mut mice, detect_by_vendor());
+    // Bluetooth mice no HID driver reaches, whose battery the system reads.
+    bluetooth::add_battery_only_mice(&mut mice);
     mice
 }
 
@@ -470,6 +478,10 @@ fn write_settings_held(
 /// (e.g. asleep or disconnected).
 pub fn read_status(device_id: &str) -> Result<Option<NativeStatus>> {
     let brand = device_id.split(':').next().unwrap_or_default();
+    // Read from the system's Bluetooth stack, not the HID bus.
+    if brand.eq_ignore_ascii_case(bluetooth::BRAND) {
+        return bluetooth::read_status(device_id);
+    }
     let _access = device_access_within(DEVICE_ACCESS_WAIT)?;
     ensure_native_ownership()?;
     if brand.eq_ignore_ascii_case(pulsar::BRAND) {
