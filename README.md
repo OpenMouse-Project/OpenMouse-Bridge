@@ -121,7 +121,14 @@ services.udev.packages = [
 environment.etc."udev/openmouse-bridge-is-mouse".source = ./openmouse-bridge-is-mouse;
 ```
 
-Run `sudo nixos-rebuild switch`, then reconnect the mouse or receiver.
+Run `sudo nixos-rebuild switch`, then run:
+
+```sh
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput --action=change
+```
+
+Then reconnect the mouse or receiver.
 
 Linux notes: the tray uses StatusNotifierItem/DBusMenu on the session bus
 (KDE Plasma and other compatible hosts; GNOME needs an AppIndicator/SNI
