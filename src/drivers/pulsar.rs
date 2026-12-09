@@ -56,6 +56,9 @@ pub(super) fn read_settings() -> Result<(Option<u32>, Option<u32>)> {
 /// with, so the decode paths are hardware-verified.
 fn read_flash_settings(device: &PulsarDevice) -> Result<(Option<u32>, Option<u32>)> {
     let polling_rate_hz = decode_polling_rate(device.read_flash(flash::REPORT_RATE, 2)?[0]);
+    if !device.dpi_codec {
+        return Ok((None, polling_rate_hz));
+    }
     let stage = device.read_flash(flash::CURRENT_DPI, 2)?[0].min(7) as u16;
     let dpi = decode_dpi(&device.read_flash(flash::DPI_VALUES + stage * 4, 4)?);
     Ok((dpi, polling_rate_hz))
@@ -111,6 +114,14 @@ pub const PULSAR_4K_RECEIVER_PRODUCT_ID: u16 = 0xf509;
 fn is_candidate(vendor_id: u16, product_id: u16) -> bool {
     vendor_id == VENDOR_ID
         || (vendor_id == COMPX_VENDOR_ID && product_id == PULSAR_4K_RECEIVER_PRODUCT_ID)
+}
+
+/// Whether the 0x3710 DPI codec (`decode_dpi`/`encode_dpi`) applies. The 4K
+/// Wireless Receiver uses a flat 50-step encoding that is not implemented
+/// here, so it only gets battery and polling-rate reads: no DPI is read or
+/// written for it.
+fn supports_dpi_codec(vendor_id: u16) -> bool {
+    vendor_id == VENDOR_ID
 }
 
 const CONFIG_REPORT_ID: u8 = 0x08;
@@ -236,6 +247,8 @@ fn dpi_options() -> Vec<u32> {
 pub struct PulsarDevice {
     device: hidapi::HidDevice,
     max_polling_rate_hz: u32,
+    /// False for the 4K Wireless Receiver; see `supports_dpi_codec`.
+    dpi_codec: bool,
 }
 
 impl PulsarDevice {
@@ -251,14 +264,14 @@ impl PulsarDevice {
         let candidates = api
             .device_list()
             .filter(|info| is_candidate(info.vendor_id(), info.product_id()))
-            .map(|info| info.path().to_owned())
+            .map(|info| (info.path().to_owned(), supports_dpi_codec(info.vendor_id())))
             .collect::<Vec<_>>();
         if candidates.is_empty() {
             bail!(
                 "no HID interface with Pulsar's vendor id (0x{VENDOR_ID:04x}) or the 4K Wireless Receiver (0x{COMPX_VENDOR_ID:04x}:0x{PULSAR_4K_RECEIVER_PRODUCT_ID:04x}) was found",
             );
         }
-        for path in candidates {
+        for (path, dpi_codec) in candidates {
             let device = match api.open_path(&path) {
                 Ok(device) => device,
                 Err(error) => {
@@ -269,6 +282,7 @@ impl PulsarDevice {
             let candidate = Self {
                 device,
                 max_polling_rate_hz: 1000,
+                dpi_codec,
             };
             match candidate.identify() {
                 Ok(max_polling_rate_hz) => {
@@ -330,6 +344,9 @@ impl PulsarDevice {
     /// Sets DPI on the mouse's currently active DPI stage, reads it back, and
     /// errors if the mouse did not actually keep the requested value.
     pub fn set_dpi(&self, dpi: u32) -> Result<u32> {
+        if !self.dpi_codec {
+            bail!("setting DPI is not supported on the Pulsar 4K Wireless Receiver yet");
+        }
         if !dpi_options().contains(&dpi) {
             bail!("{dpi} DPI is not supported by this Pulsar sensor");
         }
@@ -504,6 +521,13 @@ mod tests {
         assert!(!is_candidate(0x3554, 0xf54f));
         // Other vendors are never touched.
         assert!(!is_candidate(0x046d, 0xf509));
+    }
+
+    #[test]
+    fn only_the_pulsar_vendor_uses_the_dpi_codec() {
+        assert!(supports_dpi_codec(VENDOR_ID));
+        // The 4K receiver's flat 50-step DPI encoding is not implemented.
+        assert!(!supports_dpi_codec(COMPX_VENDOR_ID));
     }
 
     #[test]
