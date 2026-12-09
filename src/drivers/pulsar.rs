@@ -56,11 +56,8 @@ pub(super) fn read_settings() -> Result<(Option<u32>, Option<u32>)> {
 /// with, so the decode paths are hardware-verified.
 fn read_flash_settings(device: &PulsarDevice) -> Result<(Option<u32>, Option<u32>)> {
     let polling_rate_hz = decode_polling_rate(device.read_flash(flash::REPORT_RATE, 2)?[0]);
-    if !device.dpi_codec {
-        return Ok((None, polling_rate_hz));
-    }
     let stage = device.read_flash(flash::CURRENT_DPI, 2)?[0].min(7) as u16;
-    let dpi = decode_dpi(&device.read_flash(flash::DPI_VALUES + stage * 4, 4)?);
+    let dpi = device.decode_dpi(&device.read_flash(flash::DPI_VALUES + stage * 4, 4)?);
     Ok((dpi, polling_rate_hz))
 }
 
@@ -116,12 +113,11 @@ fn is_candidate(vendor_id: u16, product_id: u16) -> bool {
         || (vendor_id == COMPX_VENDOR_ID && product_id == PULSAR_4K_RECEIVER_PRODUCT_ID)
 }
 
-/// Whether the 0x3710 DPI codec (`decode_dpi`/`encode_dpi`) applies. The 4K
-/// Wireless Receiver uses a flat 50-step encoding that is not implemented
-/// here, so it only gets battery and polling-rate reads: no DPI is read or
-/// written for it.
-fn supports_dpi_codec(vendor_id: u16) -> bool {
-    vendor_id == VENDOR_ID
+/// Whether a device uses the flat 50-step DPI encoding (`*_vgn_*`) instead of
+/// the 0x3710 one. Branch on vendor id, as the web app does: every
+/// candidate on CompX's shared vendor id is the 4K Wireless Receiver.
+fn uses_vgn_dpi(vendor_id: u16) -> bool {
+    vendor_id == COMPX_VENDOR_ID
 }
 
 const CONFIG_REPORT_ID: u8 = 0x08;
@@ -180,9 +176,8 @@ fn encode_polling_rate(rate_hz: u32) -> Result<u8> {
 }
 
 /// The 10-step low range plus a dpiEx-flagged high range real Pulsar-vendor
-/// flash mice (including the X2 CrazyLight, CID 0x57) use. Do not apply this
-/// to the Pulsar 4K Wireless Receiver (vendor 0x3554) - it uses a flat
-/// 50-step encoding with no dpiEx branching (`pulsarVgn*` in the TS source).
+/// flash mice (including the X2 CrazyLight, CID 0x57) use. Not for the Pulsar
+/// 4K Wireless Receiver (vendor 0x3554); see `decode_vgn_dpi`.
 fn decode_dpi(data: &[u8]) -> Option<u32> {
     if data.len() < 4 {
         return None;
@@ -242,13 +237,43 @@ fn dpi_options() -> Vec<u32> {
     options
 }
 
-/// A connected, identified Pulsar-vendor HID interface, ready to accept DPI
-/// and polling-rate writes.
+/// The Pulsar 4K Wireless Receiver's flat 50-step DPI encoding with no dpiEx
+/// branching (`pulsarVgnDecodeDpi` in the TS source).
+fn decode_vgn_dpi(data: &[u8]) -> Option<u32> {
+    if data.len() < 4 {
+        return None;
+    }
+    let (low, duplicate, flags, checksum) = (data[0], data[1], data[2], data[3]);
+    if low != duplicate {
+        return None;
+    }
+    let sum = (low as u32 + duplicate as u32 + flags as u32 + checksum as u32) & 0xff;
+    if sum != 0x55 {
+        return None;
+    }
+    Some((((((flags >> 2) & 0x03) as u32) << 8) + low as u32 + 1) * 50)
+}
+
+fn encode_vgn_dpi(dpi: u32) -> [u8; 4] {
+    let encoded = dpi / 50 - 1;
+    let low = (encoded & 0xff) as u8;
+    let high = ((encoded >> 8) & 0x03) as u8;
+    let flags = (high << 2) | (high << 6);
+    let checksum = (0x55u32.wrapping_sub(low as u32 * 2 + flags as u32) & 0xff) as u8;
+    [low, low, flags, checksum]
+}
+
+fn is_vgn_dpi_option(dpi: u32) -> bool {
+    (50..=26_000).contains(&dpi) && dpi.is_multiple_of(50)
+}
+
+/// A connected, identified Pulsar HID interface, ready to accept DPI and
+/// polling-rate writes.
 pub struct PulsarDevice {
     device: hidapi::HidDevice,
     max_polling_rate_hz: u32,
-    /// False for the 4K Wireless Receiver; see `supports_dpi_codec`.
-    dpi_codec: bool,
+    /// True for the 4K Wireless Receiver, which encodes DPI differently.
+    vgn_dpi: bool,
 }
 
 impl PulsarDevice {
@@ -264,14 +289,14 @@ impl PulsarDevice {
         let candidates = api
             .device_list()
             .filter(|info| is_candidate(info.vendor_id(), info.product_id()))
-            .map(|info| (info.path().to_owned(), supports_dpi_codec(info.vendor_id())))
+            .map(|info| (info.path().to_owned(), uses_vgn_dpi(info.vendor_id())))
             .collect::<Vec<_>>();
         if candidates.is_empty() {
             bail!(
                 "no HID interface with Pulsar's vendor id (0x{VENDOR_ID:04x}) or the 4K Wireless Receiver (0x{COMPX_VENDOR_ID:04x}:0x{PULSAR_4K_RECEIVER_PRODUCT_ID:04x}) was found",
             );
         }
-        for (path, dpi_codec) in candidates {
+        for (path, vgn_dpi) in candidates {
             let device = match api.open_path(&path) {
                 Ok(device) => device,
                 Err(error) => {
@@ -282,7 +307,7 @@ impl PulsarDevice {
             let candidate = Self {
                 device,
                 max_polling_rate_hz: 1000,
-                dpi_codec,
+                vgn_dpi,
             };
             match candidate.identify() {
                 Ok(max_polling_rate_hz) => {
@@ -344,23 +369,41 @@ impl PulsarDevice {
     /// Sets DPI on the mouse's currently active DPI stage, reads it back, and
     /// errors if the mouse did not actually keep the requested value.
     pub fn set_dpi(&self, dpi: u32) -> Result<u32> {
-        if !self.dpi_codec {
-            bail!("setting DPI is not supported on the Pulsar 4K Wireless Receiver yet");
-        }
-        if !dpi_options().contains(&dpi) {
+        let supported = if self.vgn_dpi {
+            is_vgn_dpi_option(dpi)
+        } else {
+            dpi_options().contains(&dpi)
+        };
+        if !supported {
             bail!("{dpi} DPI is not supported by this Pulsar sensor");
         }
         self.with_device_control(|| {
             let current_stage = self.read_flash(flash::CURRENT_DPI, 2)?[0].min(7) as u16;
             let address = flash::DPI_VALUES + current_stage * 4;
-            self.write_flash(address, &encode_dpi(dpi))?;
-            let confirmed = decode_dpi(&self.read_flash(address, 4)?);
+            self.write_flash(address, &self.encode_dpi(dpi))?;
+            let confirmed = self.decode_dpi(&self.read_flash(address, 4)?);
             match confirmed {
                 Some(value) if value == dpi => Ok(value),
                 Some(value) => bail!("the mouse kept {value} DPI instead of {dpi} DPI"),
                 None => bail!("the mouse did not confirm the requested DPI"),
             }
         })
+    }
+
+    fn encode_dpi(&self, dpi: u32) -> [u8; 4] {
+        if self.vgn_dpi {
+            encode_vgn_dpi(dpi)
+        } else {
+            encode_dpi(dpi)
+        }
+    }
+
+    fn decode_dpi(&self, data: &[u8]) -> Option<u32> {
+        if self.vgn_dpi {
+            decode_vgn_dpi(data)
+        } else {
+            decode_dpi(data)
+        }
     }
 
     /// Wraps a flash read/write in the receiver's host-control handshake:
@@ -524,10 +567,34 @@ mod tests {
     }
 
     #[test]
-    fn only_the_pulsar_vendor_uses_the_dpi_codec() {
-        assert!(supports_dpi_codec(VENDOR_ID));
-        // The 4K receiver's flat 50-step DPI encoding is not implemented.
-        assert!(!supports_dpi_codec(COMPX_VENDOR_ID));
+    fn only_the_4k_receiver_uses_the_flat_dpi_encoding() {
+        assert!(!uses_vgn_dpi(VENDOR_ID));
+        assert!(uses_vgn_dpi(COMPX_VENDOR_ID));
+    }
+
+    #[test]
+    fn vgn_dpi_round_trips_through_encode_and_decode() {
+        for dpi in [50, 400, 800, 1600, 12_800, 13_000, 25_950, 26_000] {
+            assert!(is_vgn_dpi_option(dpi));
+            let encoded = encode_vgn_dpi(dpi);
+            assert_eq!(
+                decode_vgn_dpi(&encoded),
+                Some(dpi),
+                "dpi={dpi} encoded={encoded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vgn_dpi_matches_the_web_apps_flat_50_step_bytes() {
+        // pulsarVgnEncodeDpi(800): encoded 15 -> [15, 15, 0, 0x55 - 30].
+        assert_eq!(encode_vgn_dpi(800), [15, 15, 0, 0x37]);
+        // The same bytes mean 160 DPI on the 0x3710 codec, 800 here.
+        assert_eq!(decode_dpi(&[15, 15, 0, 0x37]), Some(160));
+        assert_eq!(decode_vgn_dpi(&[15, 15, 0, 0x37]), Some(800));
+        assert!(!is_vgn_dpi_option(25));
+        assert!(!is_vgn_dpi_option(425));
+        assert!(!is_vgn_dpi_option(26_050));
     }
 
     #[test]
