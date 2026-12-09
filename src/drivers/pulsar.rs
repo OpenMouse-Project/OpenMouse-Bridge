@@ -1,4 +1,5 @@
-//! Native HID driver for real Pulsar-vendor (0x3710) mice, so Bridge can push
+//! Native HID driver for Pulsar mice (vendor 0x3710, and the 4K Wireless
+//! Receiver on CompX's shared 0x3554 vendor id), so Bridge can push
 //! DPI and polling-rate changes to the mouse on its own - without a browser
 //! tab open and holding a WebHID connection.
 //!
@@ -93,10 +94,24 @@ pub fn read_status() -> Result<Option<NativeStatus>> {
     })
 }
 
-/// Real Pulsar-branded mice and dongles. The Pulsar 4K Wireless Receiver
-/// shares a report-8 16-byte protocol but enumerates under a different,
-/// shared vendor id (0x3554) that other brands also use - out of scope here.
+/// Real Pulsar-branded mice and dongles.
 pub const VENDOR_ID: u16 = 0x3710;
+
+/// CompX's shared vendor id, which the Pulsar 4K Wireless Receiver enumerates
+/// under. Only that receiver's product id is accepted here, not the whole
+/// vendor id that other brands also use.
+const COMPX_VENDOR_ID: u16 = 0x3554;
+pub const PULSAR_4K_RECEIVER_PRODUCT_ID: u16 = 0xf509;
+
+/// Whether a HID interface can be this driver's report-8 config channel:
+/// anything on Pulsar's own vendor id, plus the 4K Wireless Receiver. The
+/// 4K receiver speaks the same protocol, and the web app's `PulsarHidClient`
+/// already drives it. Interfaces that are not the config channel still fail
+/// `identify()` and are skipped.
+fn is_candidate(vendor_id: u16, product_id: u16) -> bool {
+    vendor_id == VENDOR_ID
+        || (vendor_id == COMPX_VENDOR_ID && product_id == PULSAR_4K_RECEIVER_PRODUCT_ID)
+}
 
 const CONFIG_REPORT_ID: u8 = 0x08;
 const PACKET_LENGTH: usize = 16;
@@ -235,11 +250,13 @@ impl PulsarDevice {
         let mut last_error: Option<anyhow::Error> = None;
         let candidates = api
             .device_list()
-            .filter(|info| info.vendor_id() == VENDOR_ID)
+            .filter(|info| is_candidate(info.vendor_id(), info.product_id()))
             .map(|info| info.path().to_owned())
             .collect::<Vec<_>>();
         if candidates.is_empty() {
-            bail!("no HID interface with Pulsar's vendor id (0x{VENDOR_ID:04x}) was found");
+            bail!(
+                "no HID interface with Pulsar's vendor id (0x{VENDOR_ID:04x}) or the 4K Wireless Receiver (0x{COMPX_VENDOR_ID:04x}:0x{PULSAR_4K_RECEIVER_PRODUCT_ID:04x}) was found",
+            );
         }
         for path in candidates {
             let device = match api.open_path(&path) {
@@ -473,6 +490,21 @@ fn assert_accepted(response: &[u8; PACKET_LENGTH], operation: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidates_cover_pulsar_vendor_and_the_4k_receiver() {
+        // Pulsar's own vendor id, any product.
+        assert!(is_candidate(VENDOR_ID, 0x0001));
+        // Pulsar 4K Wireless Receiver on CompX's shared vendor id.
+        assert!(is_candidate(0x3554, 0xf509));
+        // Other products on CompX's shared vendor id stay with their brands.
+        assert!(!is_candidate(0x3554, 0xfb56));
+        assert!(!is_candidate(0x3554, 0xf515));
+        assert!(!is_candidate(0x3554, 0xf500));
+        assert!(!is_candidate(0x3554, 0xf54f));
+        // Other vendors are never touched.
+        assert!(!is_candidate(0x046d, 0xf509));
+    }
 
     #[test]
     fn dpi_round_trips_through_encode_and_decode() {
