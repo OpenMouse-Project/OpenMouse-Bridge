@@ -104,7 +104,24 @@ On Linux, install the system libraries for the window first (Ubuntu 22.04 or
 sudo apt-get update && sudo apt-get install -y build-essential clang cmake pkg-config libudev-dev libssl-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev libgl1-mesa-dev libfontconfig-dev libfreetype-dev libasound2-dev
 ```
 
-NixOS users can build and run Bridge with `nix run` from this checkout (or `nix run github:OpenMouse-Project/OpenMouse-Bridge` after this support is merged). The flake builds against NixOS libraries and exposes the system Vulkan ICD. HID access still needs a udev rule; see the installer help and configure the rule declaratively in NixOS.
+NixOS users can build and run Bridge with `nix run` from this checkout (or `nix run github:OpenMouse-Project/OpenMouse-Bridge` after this support is merged). The flake builds against NixOS libraries and exposes the system Vulkan ICD.
+
+For HID access on a NixOS desktop, save these two files next to your `configuration.nix`:
+
+- `69-openmouse-bridge.rules`: copy the [rule body](install-linux.sh#L210-L216) and replace `@ACCESS@` with `TAG+="uaccess"`.
+- `openmouse-bridge-is-mouse`: copy the [helper script](install-linux.sh#L223-L312), starting at `#!/bin/sh`.
+
+Add both to your NixOS configuration:
+
+```nix
+services.udev.packages = [
+  (pkgs.writeTextDir "lib/udev/rules.d/69-openmouse-bridge.rules"
+    (builtins.readFile ./69-openmouse-bridge.rules))
+];
+environment.etc."udev/openmouse-bridge-is-mouse".source = ./openmouse-bridge-is-mouse;
+```
+
+Run `sudo nixos-rebuild switch`, then reconnect the mouse or receiver.
 
 Linux notes: the tray uses StatusNotifierItem/DBusMenu on the session bus
 (KDE Plasma and other compatible hosts; GNOME needs an AppIndicator/SNI

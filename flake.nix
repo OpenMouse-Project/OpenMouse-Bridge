@@ -18,6 +18,7 @@
             npmDepsHash = "sha256-MStZBaKtae/wXX1Vh/XGZcpzmRjZxWI14BR9p3s/7wA=";
             makeCacheWritable = true;
             forceGitDeps = true;
+            env.npm_config_build_from_source = "true";
             npmInstallFlags = [ "--ignore-scripts=false" ];
             nativeBuildInputs = with pkgs; [ nodejs_24 pkg-config python3 ];
             buildInputs = with pkgs; [ libusb1 systemd ];
