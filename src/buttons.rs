@@ -326,10 +326,10 @@ impl Running {
 
 impl ButtonListener {
     /// Makes the helper match `desired`: started for new assignments, stopped
-    /// when there are none. `may_start` is false while a control panel holds
-    /// the mouse, so a new helper does not open it underneath. Stopping and
+    /// when there are none. The helper uses its own HID++ software ID, so it runs
+    /// alongside a control panel that holds the same mouse. Stopping and
     /// starting wait on the helper, so they run off the caller's thread.
-    pub fn update(self: &Arc<Self>, desired: Option<Assignments>, may_start: bool) {
+    pub fn update(self: &Arc<Self>, desired: Option<Assignments>) {
         // New keys for a listener that is already running need no helper at
         // all, so they are applied at once even while a panel holds the mouse.
         // The caller is the async monitor loop, and a helper starting or stopping
@@ -347,22 +347,10 @@ impl ButtonListener {
         let in_step = running.as_ref().map_or(desired.is_none(), |current| {
             current.matches(desired.as_ref())
         });
-        let holds_old = running.is_some();
         drop(running);
         if in_step {
             return;
         }
-        // A panel holding the mouse keeps a new helper from starting. One for a profile
-        // that is no longer the active one must not keep pressing keys meanwhile, so it
-        // is stopped, and the new one starts once the panel lets go.
-        let desired = if desired.is_some() && !may_start {
-            if !holds_old {
-                return;
-            }
-            None
-        } else {
-            desired
-        };
         let waiting = *self
             .retry_after
             .lock()
