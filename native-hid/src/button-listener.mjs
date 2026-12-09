@@ -40,6 +40,7 @@ function withTimeout(promise, ms, label) {
 /** Opens a candidate class on one device and reads its status, or rejects and closes it. */
 async function probe(device, candidate) {
   const module = await import(candidate.module);
+  module.claimSecondarySoftwareId?.();
   const client = new module[candidate.exportName](device);
   try {
     await withTimeout(client.open(), STEP_TIMEOUT_MS, `${candidate.exportName}.open()`);

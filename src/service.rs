@@ -1853,8 +1853,7 @@ impl BridgeService {
                     });
                 drop(state);
                 let panel_connected = crate::hid::client_session_active();
-                // A control panel holding the mouse is not interrupted by a new helper.
-                service.buttons.update(desired_buttons, !panel_connected);
+                service.buttons.update(desired_buttons);
                 let outcome = service.reconcile_native().await;
                 if let Some((current, previous, true)) = switch
                     && let Some(message) = switch_message(
