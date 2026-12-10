@@ -50,6 +50,7 @@ export async function selectClient(pairs, probe, { preferBattery = false, batter
       found = await (fallback ? within(probe(device, candidate), remaining) : probe(device, candidate));
     } catch (error) {
       attempts.push(`${candidate.exportName} on ${device.productName || "unknown device"}: ${error.message}`);
+      if (error.budgetSpent) break;
       continue;
     }
     if (!preferBattery || hasBattery(found.status)) return { ...found, attempts };
@@ -67,7 +68,10 @@ export async function selectClient(pairs, probe, { preferBattery = false, batter
 function within(promise, ms) {
   let timer;
   const timeout = new Promise((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`no answer within the ${ms} ms left for a battery search`)), ms);
+    timer = setTimeout(() => reject(Object.assign(
+      new Error(`no answer within the ${ms} ms left for a battery search`),
+      { budgetSpent: true },
+    )), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
