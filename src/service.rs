@@ -16,7 +16,7 @@ use crate::{
     applications::{self, ApplicationInfo},
     config::{self, ApplicationProfile, BridgeConfig, GameConfig, LocalApplication},
     devices::{self, DeviceStore, KnownDevice},
-    drivers,
+    drivers::{self, NativeStatus},
     games::GameDetector,
     platform,
 };
@@ -1539,6 +1539,15 @@ impl BridgeService {
         Ok(alert)
     }
 
+    /// Records a native read of a mouse that reports its settings but no
+    /// battery: its row shows them and it counts as awake. The battery list,
+    /// and so the tray and the low-battery alert, stay as they were.
+    pub async fn record_native_settings(&self, update: KnownDevice) {
+        let mut state = self.inner.write().await;
+        state.asleep.remove(&update.id);
+        remember_known(&mut state.known, update);
+    }
+
     /// Reads the battery of every mouse in the saved profiles on an interval
     /// and records it like a reading from the control panel, which raises the
     /// low-battery notification. Polling pauses while the control panel holds
@@ -2111,15 +2120,44 @@ async fn poll_devices(service: &BridgeService, recorded: &mut usize, failed: &mu
         };
         let outcome = read.await;
         match outcome {
-            Ok(Ok(Some(status))) => {
+            Ok(Ok(Some(NativeStatus {
+                battery: None,
+                dpi,
+                polling_rate_hz,
+                switch_mode,
+            }))) => {
+                // Settings but no battery: the mouse answered, so its row
+                // shows them, while the tray and the battery alerts have
+                // nothing to go on.
+                service
+                    .record_native_settings(KnownDevice {
+                        id: device_id.clone(),
+                        name: device_name,
+                        last_seen: devices::unix_now(),
+                        percent: None,
+                        charging: None,
+                        dpi,
+                        polling_rate_hz,
+                        switch_mode,
+                        via: read_through(&device_id, &discovered),
+                        native: true,
+                    })
+                    .await;
+                *recorded += 1;
+            }
+            Ok(Ok(Some(NativeStatus {
+                battery: Some(battery),
+                dpi,
+                polling_rate_hz,
+                switch_mode,
+            }))) => {
                 // The web panel reports batteries as `<brand>:<model>` (the
                 // driver's own model name), while discovery ids use the HID
                 // descriptor's tail (a LIGHTSPEED receiver reads
                 // `Logitech:046d:c547`). Recording under the panel's name
                 // for the same physical mouse keeps one entry instead of
                 // duplicate rows; the discovery-shaped entry is dropped.
-                let record_id = status
-                    .battery
+                let record_id = battery
                     .reported_name
                     .as_ref()
                     .map(|name| canonical_battery_identity(&device_id, name))
@@ -2132,15 +2170,15 @@ async fn poll_devices(service: &BridgeService, recorded: &mut usize, failed: &mu
                         save_known(&mut state.known);
                     }
                 }
-                let record_name = status.battery.reported_name.clone().unwrap_or(device_name);
+                let record_name = battery.reported_name.unwrap_or(device_name);
                 let reading = BatteryReading {
                     device_id: record_id,
                     device_name: record_name,
-                    percent: status.battery.percent,
-                    charging: status.battery.charging,
-                    dpi: status.dpi,
-                    polling_rate_hz: status.polling_rate_hz,
-                    switch_mode: status.switch_mode,
+                    percent: battery.percent,
+                    charging: battery.charging,
+                    dpi,
+                    polling_rate_hz,
+                    switch_mode,
                     via: read_through(&device_id, &discovered),
                     native: true,
                 };
@@ -2151,7 +2189,7 @@ async fn poll_devices(service: &BridgeService, recorded: &mut usize, failed: &mu
                 }
             }
             Ok(Ok(None)) => {
-                tracing::debug!(%device_id, "No native battery reader for this device");
+                tracing::debug!(%device_id, "No native battery or settings reader for this device");
             }
             Ok(Err(error)) => {
                 tracing::debug!(%error, %device_id, "Could not read the mouse battery");
@@ -3354,6 +3392,35 @@ mod tests {
         assert!(!known[0].connected);
         assert!(known[0].last_seen_seconds_ago >= 3 * 60 * 60);
         assert_eq!(known[0].percent, Some(40));
+    }
+
+    #[tokio::test]
+    async fn a_mouse_without_a_battery_shows_its_settings_but_no_battery() {
+        let bridge = service(BridgeConfig::default());
+        bridge.inner.write().await.asleep.insert("8BitDo:r8".into());
+        bridge
+            .record_native_settings(KnownDevice {
+                id: "8BitDo:r8".into(),
+                name: "8BitDo Retro R8 Mouse Adapter".into(),
+                last_seen: devices::unix_now(),
+                percent: None,
+                charging: None,
+                dpi: Some(1200),
+                polling_rate_hz: Some(500),
+                switch_mode: None,
+                via: None,
+                native: true,
+            })
+            .await;
+        let snapshot = bridge.snapshot().await;
+        // Nothing for the tray or the low-battery alert to show.
+        assert!(snapshot.batteries.is_empty());
+        let known = &snapshot.known_devices;
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0].state, KnownDeviceState::Connected);
+        assert_eq!(known[0].percent, None);
+        assert_eq!(known[0].dpi, Some(1200));
+        assert_eq!(known[0].polling_rate_hz, Some(500));
     }
 
     #[tokio::test]

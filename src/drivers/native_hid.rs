@@ -117,7 +117,9 @@ pub struct NativeBattery {
 /// battery plus the settings currently in effect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeStatus {
-    pub battery: NativeBattery,
+    /// `None` for a mouse that reports its settings but no battery (the
+    /// 8BitDo Retro R8 through its receiver).
+    pub battery: Option<NativeBattery>,
     pub dpi: Option<u32>,
     pub polling_rate_hz: Option<u32>,
     /// Logitech's LightForce switch mode; `None` for brands without one.
@@ -230,16 +232,21 @@ pub(super) fn read_settings(
     )))
 }
 
+/// The reply's battery and settings, or `None` when it carries neither. A
+/// driver fills in 0 for DPI and polling rate it could not read (a mouse
+/// asleep behind its receiver), so 0 reads as unknown.
 fn parse_status(reply: StatusReply) -> Option<NativeStatus> {
-    let battery = parse_battery(&reply)?;
-    Some(NativeStatus {
-        battery,
-        dpi: coerce_dpi(reply.dpi.as_ref()),
+    let status = NativeStatus {
+        battery: parse_battery(&reply),
+        dpi: coerce_dpi(reply.dpi.as_ref()).filter(|dpi| *dpi > 0),
         polling_rate_hz: reply
             .polling_rate_hz
-            .and_then(|rate| u32::try_from(rate.round() as i64).ok()),
+            .and_then(|rate| u32::try_from(rate.round() as i64).ok())
+            .filter(|rate| *rate > 0),
         switch_mode: reply.switch_mode.filter(|mode| !mode.trim().is_empty()),
-    })
+    };
+    let has_settings = status.dpi.is_some() || status.polling_rate_hz.is_some();
+    (status.battery.is_some() || has_settings).then_some(status)
 }
 
 fn parse_battery(reply: &StatusReply) -> Option<NativeBattery> {
@@ -555,11 +562,11 @@ mod tests {
         assert_eq!(
             parse_status(reply(Some(41.0), Some("Discharging"))),
             Some(NativeStatus {
-                battery: NativeBattery {
+                battery: Some(NativeBattery {
                     percent: 41,
                     charging: false,
                     reported_name: None,
-                },
+                }),
                 dpi: None,
                 polling_rate_hz: None,
                 switch_mode: None,
@@ -568,11 +575,11 @@ mod tests {
         assert_eq!(
             parse_status(reply(Some(87.6), Some("Charging slowly"))),
             Some(NativeStatus {
-                battery: NativeBattery {
+                battery: Some(NativeBattery {
                     percent: 88,
                     charging: true,
                     reported_name: None,
-                },
+                }),
                 dpi: None,
                 polling_rate_hz: None,
                 switch_mode: None,
@@ -580,18 +587,20 @@ mod tests {
         );
         assert_eq!(parse_status(reply(None, Some("Unknown"))), None);
         assert_eq!(
-            parse_status(reply(Some(140.0), None)).map(|status| status.battery.percent),
+            parse_status(reply(Some(140.0), None))
+                .and_then(|status| status.battery)
+                .map(|battery| battery.percent),
             Some(100)
         );
         // The driver's model name rides along for better tray labels.
         assert_eq!(
             parse_status(named_reply("G Pro X Superlight 2")),
             Some(NativeStatus {
-                battery: NativeBattery {
+                battery: Some(NativeBattery {
                     percent: 41,
                     charging: false,
                     reported_name: Some("G Pro X Superlight 2".into()),
-                },
+                }),
                 dpi: None,
                 polling_rate_hz: None,
                 switch_mode: None,
@@ -599,7 +608,9 @@ mod tests {
         );
         // A blank name is treated as no name.
         assert_eq!(
-            parse_status(named_reply("   ")).and_then(|status| status.battery.reported_name),
+            parse_status(named_reply("   "))
+                .and_then(|status| status.battery)
+                .and_then(|battery| battery.reported_name),
             None
         );
     }
@@ -614,11 +625,11 @@ mod tests {
         assert_eq!(
             parse_status(logitech),
             Some(NativeStatus {
-                battery: NativeBattery {
+                battery: Some(NativeBattery {
                     percent: 81,
                     charging: false,
                     reported_name: Some("G Pro X Superlight 2".into()),
-                },
+                }),
                 dpi: Some(800),
                 polling_rate_hz: Some(1000),
                 switch_mode: Some("Optical".into()),
@@ -632,6 +643,28 @@ mod tests {
         let status = parse_status(staged).expect("staged status parses");
         assert_eq!(status.dpi, Some(400));
         assert_eq!(status.switch_mode, None);
+    }
+
+    #[test]
+    fn keeps_the_settings_of_a_mouse_without_a_battery() {
+        // The 8BitDo Retro R8 through its receiver: settings, no battery.
+        let mut r8 = reply(None, Some("Unknown"));
+        r8.dpi = Some(serde_json::json!(1200));
+        r8.polling_rate_hz = Some(500.0);
+        assert_eq!(
+            parse_status(r8),
+            Some(NativeStatus {
+                battery: None,
+                dpi: Some(1200),
+                polling_rate_hz: Some(500),
+                switch_mode: None,
+            })
+        );
+        // Asleep, the driver fills both in with 0: nothing was read.
+        let mut asleep = reply(None, Some("Unknown"));
+        asleep.dpi = Some(serde_json::json!(0));
+        asleep.polling_rate_hz = Some(0.0);
+        assert_eq!(parse_status(asleep), None);
     }
 
     #[test]
