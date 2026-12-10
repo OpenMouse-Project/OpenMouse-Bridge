@@ -97,7 +97,8 @@ impl Delux1d57Device {
         let mut last_error: Option<anyhow::Error> = None;
         let candidates = api
             .device_list()
-            .filter(|info| info.vendor_id() == VENDOR_ID_1D57)
+            // 0x211b is VortexSeries IGNIX F3 Pro (linear PAW3395 DPI + dual-nibble polling).
+            .filter(|info| info.vendor_id() == VENDOR_ID_1D57 && info.product_id() != 0x211b)
             .collect::<Vec<_>>();
 
         if candidates.is_empty() {
