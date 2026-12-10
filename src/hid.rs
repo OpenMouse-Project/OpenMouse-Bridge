@@ -106,7 +106,7 @@ fn send_exact_feature_report_windows(
             hid_device_object: HANDLE,
             report_buffer: *const c_void,
             report_buffer_length: u32,
-        ) -> i32;
+        ) -> u8;
     }
 
     const MAX_STALL_ATTEMPTS: u32 = 6;
