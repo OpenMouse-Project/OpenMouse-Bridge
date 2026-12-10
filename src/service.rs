@@ -2244,11 +2244,17 @@ fn merge_detected_mice(
 ) -> Vec<(String, String)> {
     for mouse in detected {
         let brand = mouse.device_id.split(':').next().unwrap_or_default();
-        let already_covered = profiled.iter().any(|(id, _)| {
-            id.split(':')
-                .next()
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(brand))
-        });
+        // Bluetooth ids carry each mouse's own address, so several of them
+        // are distinct mice rather than one mouse under two ids.
+        let already_covered = if brand == drivers::BLUETOOTH_BRAND {
+            profiled.iter().any(|(id, _)| *id == mouse.device_id)
+        } else {
+            profiled.iter().any(|(id, _)| {
+                id.split(':')
+                    .next()
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(brand))
+            })
+        };
         if !already_covered {
             profiled.push((mouse.device_id.clone(), mouse.name.clone()));
         }
@@ -4133,6 +4139,22 @@ mod tests {
                 &[detected("Pulsar:0d1f0200", "Pulsar X2 CrazyLight")]
             ),
             vec![("Pulsar:X2 CrazyLight".to_owned(), "X2".to_owned())]
+        );
+        // Bluetooth mice are told apart by address, not merged by brand.
+        assert_eq!(
+            merge_detected_mice(
+                vec![("Bluetooth:AA".to_owned(), "R8".to_owned())],
+                &[
+                    detected("Bluetooth:AA", "R8"),
+                    detected("Bluetooth:BB", "MX Anywhere"),
+                    detected("Bluetooth:CC", "Pebble")
+                ]
+            ),
+            vec![
+                ("Bluetooth:AA".to_owned(), "R8".to_owned()),
+                ("Bluetooth:BB".to_owned(), "MX Anywhere".to_owned()),
+                ("Bluetooth:CC".to_owned(), "Pebble".to_owned())
+            ]
         );
         // Brand matching is case-insensitive; other brands still merge.
         assert_eq!(
