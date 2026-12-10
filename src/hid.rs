@@ -35,6 +35,135 @@ const THERMALTAKE_VENDOR_ID: u16 = 0x264A;
 /// no caps and hidapi's rebuilt descriptor declares none of its 2052-byte
 /// feature reports. Reads use this buffer (report id plus 2052 bytes) instead.
 const THERMALTAKE_FEATURE_BUFFER_LEN: usize = 2053;
+const BEKEN_1D57_VENDOR_ID: u16 = 0x1D57;
+const BEKEN_1D57_CONFIG_USAGE_PAGE: u16 = 0x000B;
+
+/// Exact feature report buffer lengths (report id included) for 0x1D57 Beken
+/// mice whose 0x0B config collection declares only Constant items, so Windows
+/// strips its report caps and hidapi's rebuilt descriptor declares no feature
+/// reports. Passing caps.FeatureReportByteLength (262 on wired 1d57:211b)
+/// truncates GET_FEATURE to 6 bytes on hardware (262 & 0xff = 6), so reads
+/// must request each report's exact length.
+fn beken_1d57_feature_buffer_len(report_id: u8) -> Option<usize> {
+    match report_id {
+        0x04 => Some(56),  // DPI table and sensor switches
+        0x05 => Some(15),  // lighting, sleep timers, debounce
+        0x06 => Some(9),   // polling rate
+        0x07 => Some(8),   // wake-up mode
+        0x08 => Some(59),  // 18 button slots
+        0x09 => Some(64),  // macro chunk
+        0x0A => Some(128), // full profile
+        0x0B => Some(8),   // firmware version
+        0x0C => Some(10),  // profile header
+        0xA0 => Some(8),   // read-back staging and readiness
+        _ => None,
+    }
+}
+
+/// Persistent Win32 HID handle for exact-length `HidD_SetFeature` calls on
+/// Windows, closed automatically when the `OpenPath` is dropped.
+#[cfg(target_os = "windows")]
+struct WinFeatureHandle(isize);
+
+#[cfg(target_os = "windows")]
+impl Drop for WinFeatureHandle {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        // SAFETY: `self.0` was returned by `CreateFileW` and checked != INVALID_HANDLE_VALUE.
+        unsafe {
+            CloseHandle(self.0 as HANDLE);
+        }
+    }
+}
+
+/// On Windows hidapi pads every `send_feature_report` buffer up to
+/// `caps.FeatureReportByteLength` (262 bytes on wired 1d57:211b), which resets
+/// the Beken control channel with ERROR_DEVICE_NOT_CONNECTED (1167). Calling
+/// `HidD_SetFeature` directly with the exact report frame length avoids
+/// padding while staying on the stock Windows HID driver.
+///
+/// Reuses one handle per open path and retries transient Beken USB STALLs
+/// (Win32 error 31, ERROR_GEN_FAILURE) in place so Bridge never tears down and
+/// re-enumerates the whole HID device on a routine stall.
+#[cfg(target_os = "windows")]
+fn send_exact_feature_report_windows(
+    path: &CString,
+    cached_handle: &Mutex<Option<WinFeatureHandle>>,
+    frame: &[u8],
+) -> Result<(), String> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_GEN_FAILURE, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+            INVALID_HANDLE_VALUE,
+        },
+        Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
+    };
+
+    #[link(name = "hid")]
+    unsafe extern "system" {
+        fn HidD_SetFeature(
+            hid_device_object: HANDLE,
+            report_buffer: *const c_void,
+            report_buffer_length: u32,
+        ) -> u8;
+    }
+
+    const MAX_STALL_ATTEMPTS: u32 = 6;
+    const STALL_RETRY_DELAY: Duration = Duration::from_millis(35);
+
+    let report_len = u32::try_from(frame.len())
+        .map_err(|_| "HID feature report length exceeds u32".to_owned())?;
+    let mut guard = cached_handle
+        .lock()
+        .map_err(|_| "native HID feature handle lock was poisoned".to_owned())?;
+
+    if guard.is_none() {
+        let path_str = path
+            .to_str()
+            .map_err(|_| "HID device path is not valid UTF-8".to_owned())?;
+        let wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is null-terminated; valid handles are owned by `WinFeatureHandle`.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "could not open HID path for feature write (Win32 error {})",
+                unsafe { GetLastError() }
+            ));
+        }
+        *guard = Some(WinFeatureHandle(handle as isize));
+    }
+
+    let handle = guard.as_ref().expect("initialized above").0 as HANDLE;
+    for attempt in 0..MAX_STALL_ATTEMPTS {
+        // SAFETY: `handle` is open for the duration of `guard`, and `frame` is valid for `report_len`.
+        let ok = unsafe { HidD_SetFeature(handle, frame.as_ptr().cast(), report_len) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let code = unsafe { GetLastError() };
+        if code == ERROR_GEN_FAILURE && attempt + 1 < MAX_STALL_ATTEMPTS {
+            thread::sleep(STALL_RETRY_DELAY);
+            continue;
+        }
+        if code != ERROR_GEN_FAILURE {
+            // Handle may be stale after unplug or bus reset; reopen next time.
+            *guard = None;
+        }
+        return Err(format!("HidD_SetFeature failed (Win32 error {code})"));
+    }
+    unreachable!()
+}
 const RESUME_WATCH_STEP: Duration = Duration::from_secs(2);
 /// A step that overshoots by this much means the machine was suspended.
 const RESUME_GAP_THRESHOLD: Duration = Duration::from_secs(15);
@@ -352,6 +481,7 @@ impl ReportLayout {
 struct CandidatePath {
     path: CString,
     layout: ReportLayout,
+    usage_pages: Vec<u16>,
 }
 
 #[derive(Clone)]
@@ -363,8 +493,11 @@ struct Candidate {
 struct OpenPath {
     #[cfg(target_os = "windows")]
     path: CString,
+    #[cfg(target_os = "windows")]
+    feature_handle: Mutex<Option<WinFeatureHandle>>,
     device: Arc<Mutex<HidDevice>>,
     layout: ReportLayout,
+    usage_pages: Vec<u16>,
 }
 
 enum ReaderHandle {
@@ -714,8 +847,11 @@ impl HidSession {
                 Ok(device) => paths.push(OpenPath {
                     #[cfg(target_os = "windows")]
                     path: candidate_path.path.clone(),
+                    #[cfg(target_os = "windows")]
+                    feature_handle: Mutex::new(None),
                     device: Arc::new(Mutex::new(device)),
                     layout: candidate_path.layout.clone(),
+                    usage_pages: candidate_path.usage_pages.clone(),
                 }),
                 Err(error) => errors.push(error.to_string()),
             }
@@ -869,6 +1005,14 @@ impl HidSession {
             }
             open.paths
                 .iter()
+                // On 0x1D57 Beken devices the 0x000B config collection is feature-only
+                // (InputReportByteLength = 0 on Windows); starting ReadFile on it
+                // immediately fails with ERROR_INVALID_USER_BUFFER (0x6F8).
+                .filter(|path| {
+                    !(open.vendor_id == BEKEN_1D57_VENDOR_ID
+                        && path.layout.input_bits.is_empty()
+                        && path.usage_pages.contains(&BEKEN_1D57_CONFIG_USAGE_PAGE))
+                })
                 .map(|path| {
                     #[cfg(target_os = "windows")]
                     let device =
@@ -984,6 +1128,29 @@ impl HidSession {
         let layouts: Vec<&ReportLayout> = open.paths.iter().map(|path| &path.layout).collect();
         for index in report_paths(&layouts, report_id, feature) {
             let path = &open.paths[index];
+            #[cfg(target_os = "windows")]
+            if feature
+                && open.vendor_id == BEKEN_1D57_VENDOR_ID
+                && !path.layout.feature_bits.contains_key(&report_id)
+            {
+                if !path.usage_pages.contains(&BEKEN_1D57_CONFIG_USAGE_PAGE) {
+                    continue;
+                }
+                let result = path
+                    .device
+                    .lock()
+                    .map_err(|_| "native HID lock was poisoned".to_owned())
+                    .and_then(|_guard| {
+                        send_exact_feature_report_windows(&path.path, &path.feature_handle, &frame)
+                    });
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                }
+            }
             let result = path
                 .device
                 .lock()
@@ -1075,6 +1242,15 @@ impl HidSession {
                 Err(_) if open.vendor_id == RAZER_VENDOR_ID => RAZER_FEATURE_BUFFER_LEN,
                 Err(_) if open.vendor_id == MICROSOFT_VENDOR_ID => 64,
                 Err(_) if open.vendor_id == THERMALTAKE_VENDOR_ID => THERMALTAKE_FEATURE_BUFFER_LEN,
+                Err(_) if open.vendor_id == BEKEN_1D57_VENDOR_ID => {
+                    if !path.usage_pages.contains(&BEKEN_1D57_CONFIG_USAGE_PAGE) {
+                        continue;
+                    }
+                    let Some(length) = beken_1d57_feature_buffer_len(report_id) else {
+                        continue;
+                    };
+                    length
+                }
                 Err(_) => continue,
             };
             available = true;
@@ -1417,8 +1593,16 @@ fn inspect_candidate(
     for path in unique_paths {
         let (mut path_collections, layout, _) =
             inspect_path(api, &path, infos, inspect_descriptors);
+        let usage_pages = path_collections
+            .iter()
+            .map(|collection| collection.usage_page)
+            .collect();
         collections.append(&mut path_collections);
-        paths.push(CandidatePath { path, layout });
+        paths.push(CandidatePath {
+            path,
+            layout,
+            usage_pages,
+        });
     }
 
     Ok(Candidate {
@@ -2634,5 +2818,26 @@ mod tests {
         );
         assert!(blocked.contains(key));
         assert!(!blocked.contains(mouse));
+    }
+
+    #[test]
+    fn beken_1d57_feature_lengths_stay_below_8bit_truncation_limit() {
+        let expected = [
+            (0x04, 56),
+            (0x05, 15),
+            (0x06, 9),
+            (0x08, 59),
+            (0x0A, 128),
+            (0x0B, 8),
+            (0xA0, 8),
+        ];
+        for (report_id, length) in expected {
+            assert_eq!(beken_1d57_feature_buffer_len(report_id), Some(length));
+            assert!(
+                length < 256,
+                "report 0x{report_id:02x} length {length} would truncate under 8-bit wLength"
+            );
+        }
+        assert_eq!(beken_1d57_feature_buffer_len(0xFF), None);
     }
 }
