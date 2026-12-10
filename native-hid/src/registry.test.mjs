@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 
 import { DescribedDeviceAdapter } from "./hid-device-adapter.mjs";
-import { identify, knowsBrand, registryPairs } from "./registry.mjs";
+import { identify, knowsBrand, onlyUsagePageFor, registryPairs } from "./registry.mjs";
 
 /** A node-hid handle that records what is sent through it. */
 function fakeHandles({ failWrites = [] } = {}) {
@@ -205,6 +205,27 @@ test("matching on the status brand offers every claimed device", () => {
   const pairs = registryPairs(drivers, devices, "Attack Shark", { matchStatusBrand: true, Adapter });
   assert.equal(pairs.length, 2);
   assert.ok(pairs.every(({ candidate }) => candidate.requireBrand === "attack shark"));
+});
+
+test("only CompX-id Lamzu receivers and Scyrox are narrowed to their config collection", () => {
+  const lamzu = { brand: "Lamzu" };
+  assert.equal(onlyUsagePageFor(lamzu, { vendorId: 0x3554 }), 0xff02);
+  assert.equal(onlyUsagePageFor(lamzu, { vendorId: 0x373e }), undefined);
+  assert.equal(onlyUsagePageFor(lamzu, { vendorId: 0x37b0 }), undefined);
+  assert.equal(onlyUsagePageFor({ brand: "Scyrox" }, { vendorId: 0x3554 }), 0xff02);
+  assert.equal(onlyUsagePageFor({ brand: "Keychron" }, { vendorId: 0x3434 }), undefined);
+});
+
+test("a Lamzu receiver on CompX's id opens only its 0xff02 collection", () => {
+  const { Handle } = fakeHandles();
+  class Adapter extends DescribedDeviceAdapter {
+    constructor(device, options) {
+      super(device, { ...options, Handle });
+    }
+  }
+  const lamzuDrivers = [{ brand: "Lamzu", supports: (device) => device.vendorId === 0x3554, create: (device) => new FakeClient(device) }];
+  const [{ device }] = registryPairs(lamzuDrivers, [described({ key: "maya", vendorId: 0x3554 })], "lamzu", { Adapter });
+  assert.deepEqual(device._paths.map((path) => path.path), ["notify"]);
 });
 
 test("every helper script parses", async () => {
