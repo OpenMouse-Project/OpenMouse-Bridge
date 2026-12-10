@@ -108,7 +108,8 @@ const COMPX_VENDOR_ID: u16 = 0x3554;
 /// V8's 8K dongle.
 const SCYROX_PRODUCT_IDS: &[u16] = &[0xf515, 0xf517, 0xf5f7];
 
-/// The brand of a product on CompX's vendor id. Teevolution, VGN and Scyrox
+/// The brand of a product on CompX's vendor id. Pulsar's 4K Wireless Receiver,
+/// Teevolution, VGN and Scyrox
 /// share it with disjoint product ids (pulsar-hid.ts's
 /// CLAIMED_VGN_PRODUCT_IDS); Noir Gear's 0xf500 rides it too but has no
 /// native driver.
@@ -116,6 +117,7 @@ fn compx_brand(product_id: u16) -> Option<&'static str> {
     match product_id {
         0xfb56 | 0xfb57 => Some("VGN"),
         id if SCYROX_PRODUCT_IDS.contains(&id) => Some("Scyrox"),
+        pulsar::PULSAR_4K_RECEIVER_PRODUCT_ID => Some("Pulsar"),
         0xf500 => None,
         _ => Some("Teevolution"),
     }
@@ -1036,6 +1038,8 @@ mod tests {
         assert_eq!(compx_brand(0xf520), Some("Teevolution"));
         assert_eq!(compx_brand(0xfb57), Some("VGN"));
         assert_eq!(compx_brand(0xf500), None);
+        // Pulsar 4K Wireless Receiver: native Pulsar driver, not Teevolution.
+        assert_eq!(compx_brand(0xf509), Some("Pulsar"));
         // Scyrox V8S wired, its Turbo 8k dongle and the V8's 8K dongle, which
         // the Teevolution client cannot drive.
         for id in [0xf515, 0xf517, 0xf5f7] {
