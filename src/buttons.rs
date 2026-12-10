@@ -50,14 +50,15 @@ pub struct KeyAction {
     pub modifiers: u8,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Key(KeyAction),
     /// A media key, by its HID consumer usage (volume, play/pause, ...).
     Media(u16),
+    Macro(u8, Arc<macros::MacroBody>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     Down(Action),
     Up(Action),
@@ -98,7 +99,9 @@ impl Assignments {
         let mut actions = BTreeMap::new();
         for (bit, action) in buttons {
             let bit: u8 = bit.parse().ok().filter(|bit| SIDE_BUTTONS.contains(bit))?;
-            let action = if let Some(usage) = action.get("consumer") {
+            let action = if let Some(body) = action.get("macro") {
+                Action::Macro(bit, Arc::new(macros::MacroBody::parse(body)?))
+            } else if let Some(usage) = action.get("consumer") {
                 let usage = u16::try_from(usage.as_u64()?).ok()?;
                 media_virtual_key(usage)?;
                 Action::Media(usage)
@@ -141,13 +144,13 @@ pub fn transitions(
             continue;
         }
         if is {
-            let action = assignments.actions.get(&bit).copied();
-            held.insert(bit, action);
+            let action = assignments.actions.get(&bit).cloned();
+            held.insert(bit, action.clone());
             steps.push(action.map_or(Step::SideDown(bit), Step::Down));
         } else {
             let action = held
                 .remove(&bit)
-                .unwrap_or_else(|| assignments.actions.get(&bit).copied());
+                .unwrap_or_else(|| assignments.actions.get(&bit).cloned());
             steps.push(action.map_or(Step::SideUp(bit), Step::Up));
         }
     }
@@ -159,7 +162,7 @@ pub fn steps(assignments: &Assignments, previous: u8, now: u8) -> Vec<Step> {
     let mut held = HeldButtons::new();
     for bit in SIDE_BUTTONS {
         if previous & bit != 0 {
-            held.insert(bit, assignments.actions.get(&bit).copied());
+            held.insert(bit, assignments.actions.get(&bit).cloned());
         }
     }
     transitions(&mut held, assignments, previous, now)
@@ -200,6 +203,34 @@ impl HeldKeys {
 
 /// Whether Bridge can press the key on this system. A Mac has no key for Print
 /// Screen, Scroll Lock, Pause or F21 to F24, which the other systems do.
+pub(crate) fn can_press_alone(usage: u8) -> bool {
+    modifier_bit(usage).is_some() || can_press(usage)
+}
+
+fn modifier_bit(usage: u8) -> Option<u8> {
+    (0xe0..=0xe7)
+        .contains(&usage)
+        .then(|| 1 << ((usage - 0xe0) % 4))
+}
+
+fn send_key(event: player::KeyEvent) {
+    let action = Action::Key(match modifier_bit(event.usage) {
+        Some(bit) => KeyAction {
+            usage: 0,
+            modifiers: bit,
+        },
+        None => KeyAction {
+            usage: event.usage,
+            modifiers: 0,
+        },
+    });
+    execute(if event.down {
+        Step::Down(action)
+    } else {
+        Step::Up(action)
+    });
+}
+
 fn can_press(usage: u8) -> bool {
     if cfg!(target_os = "macos") {
         keymap::mac_key(usage).is_some()
@@ -518,6 +549,12 @@ fn run(
         let _ = events.send(Event::Closed);
     });
 
+    let engine = macros::Engine::start(send_key);
+    let act = |step: Step| match step {
+        Step::Down(Action::Macro(bit, body)) => engine.press(u16::from(bit), body),
+        Step::Up(Action::Macro(bit, _)) => engine.release(u16::from(bit)),
+        step => execute(step),
+    };
     let mut held = 0u8;
     // What each held button does, from the moment it went down, so a key that was
     // pressed is the key that is released even if the profile changed while it was held.
@@ -530,7 +567,7 @@ fn run(
             Ok(Event::Buttons(mask)) => {
                 for step in transitions(&mut in_use, &current(shared), held, mask) {
                     tracing::info!(mask, ?step, "Acting on a mouse button");
-                    execute(step);
+                    act(step);
                 }
                 held = mask;
             }
@@ -553,8 +590,9 @@ fn run(
     // Let go of anything still held, then close stdin: the helper stops the
     // events and puts the mouse back in the mode it was in.
     for step in transitions(&mut in_use, &current(shared), held, 0) {
-        execute(step);
+        act(step);
     }
+    drop(engine);
     drop(stdin);
     let deadline = Instant::now() + STOP_TIMEOUT;
     while Instant::now() < deadline {
@@ -571,6 +609,13 @@ fn run(
 }
 
 mod keymap;
+pub mod macros;
+mod player;
+#[cfg(target_os = "linux")]
+mod trigger_linux;
+#[cfg(target_os = "macos")]
+mod trigger_macos;
+pub mod triggers;
 
 #[cfg(target_os = "linux")]
 #[path = "buttons/linux.rs"]
@@ -628,6 +673,7 @@ mod inject {
             Step::Up(Action::Key(action)) => keys(action, false),
             Step::Down(Action::Media(usage)) => media(usage, true),
             Step::Up(Action::Media(usage)) => media(usage, false),
+            Step::Down(Action::Macro(..)) | Step::Up(Action::Macro(..)) => {}
             Step::SideDown(bit) => side(bit, true),
             Step::SideUp(bit) => side(bit, false),
         }
@@ -664,12 +710,13 @@ mod inject {
 
     /// Modifiers go down before the key and come up after it.
     fn keys(action: KeyAction, down: bool) {
-        let Some(key) = virtual_key(action.usage) else {
+        let key = virtual_key(action.usage);
+        if key.is_none() && action.usage != 0 {
             tracing::warn!(usage = action.usage, "That key cannot be pressed by Bridge");
             return;
-        };
+        }
         let mut order = modifier_keys(action.modifiers);
-        order.push(key);
+        order.extend(key);
         if !down {
             order.reverse();
         }
@@ -935,7 +982,7 @@ mod tests {
             usage: 0x68,
             modifiers: 0,
         });
-        assert_eq!(steps(&assigned, 0, FRONT), [Step::Down(action)]);
+        assert_eq!(steps(&assigned, 0, FRONT), [Step::Down(action.clone())]);
         assert_eq!(
             steps(&assigned, FRONT, FRONT),
             [],

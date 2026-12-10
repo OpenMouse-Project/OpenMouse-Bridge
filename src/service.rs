@@ -1863,6 +1863,7 @@ impl BridgeService {
                 drop(state);
                 let panel_connected = crate::hid::client_session_active();
                 service.buttons.update(desired_buttons);
+                crate::buttons::triggers::update(default.as_ref());
                 let outcome = service.reconcile_native().await;
                 if let Some((current, previous, true)) = switch
                     && let Some(message) = switch_message(

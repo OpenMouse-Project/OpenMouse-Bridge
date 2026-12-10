@@ -214,6 +214,8 @@ write_udev_rule() {
 SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", PROGRAM="/bin/sh /etc/udev/openmouse-bridge-is-mouse %S%p", @ACCESS@
 # The button listener presses keys and side buttons through a virtual keyboard and mouse.
 KERNEL=="uinput", MODE="0660", TAG+="uaccess", OPTIONS+="static_node=uinput"
+# Macro trigger keys: Bridge grabs the keyboard events a Logitech mouse sends.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="046d", PROGRAM="/bin/sh /etc/udev/openmouse-bridge-is-mouse %S%p", @ACCESS@
 OPENMOUSE_UDEV_RULE
 }
 
@@ -595,6 +597,7 @@ main() {
             $sudo udevadm control --reload-rules 2>/dev/null || true
             $sudo udevadm trigger --subsystem-match=hidraw --action=change 2>/dev/null || true
             $sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput --action=change 2>/dev/null || true
+            $sudo udevadm trigger --subsystem-match=input --action=change 2>/dev/null || true
             log "Unplug and replug the mouse (or reboot) so the new rule applies."
         fi
     else

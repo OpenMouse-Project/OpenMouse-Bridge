@@ -32,6 +32,8 @@ pub const RULE_TEMPLATE: &str = r#"# OpenMouse Bridge: let the signed-in user re
 SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", PROGRAM="/bin/sh /etc/udev/openmouse-bridge-is-mouse %S%p", @ACCESS@
 # The button listener presses keys and side buttons through a virtual keyboard and mouse.
 KERNEL=="uinput", MODE="0660", TAG+="uaccess", OPTIONS+="static_node=uinput"
+# Macro trigger keys: Bridge grabs the keyboard events a Logitech mouse sends.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="046d", PROGRAM="/bin/sh /etc/udev/openmouse-bridge-is-mouse %S%p", @ACCESS@
 "#;
 
 /// Access for the user at the seat only, through an ACL logind (or elogind)
@@ -194,6 +196,7 @@ place "$2" /etc/udev/rules.d/69-openmouse-bridge.rules
 udevadm control --reload-rules
 udevadm trigger --subsystem-match=hidraw --action=change
 udevadm trigger --subsystem-match=misc --sysname-match=uinput --action=change || true
+udevadm trigger --subsystem-match=input --action=change || true
 udevadm settle --timeout=5 || true
 "#;
 
