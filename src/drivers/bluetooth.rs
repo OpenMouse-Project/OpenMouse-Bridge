@@ -112,11 +112,11 @@ pub(super) fn read_status(device_id: &str) -> Result<Option<NativeStatus>> {
         .into_iter()
         .find(|mouse| mouse.device.device_id == device_id)
         .map(|mouse| NativeStatus {
-            battery: NativeBattery {
+            battery: Some(NativeBattery {
                 percent: mouse.percent,
                 charging: false,
                 reported_name: None,
-            },
+            }),
             dpi: None,
             polling_rate_hz: None,
             switch_mode: None,
