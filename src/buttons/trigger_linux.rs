@@ -177,10 +177,10 @@ fn read_grabbed(mut file: File, on_key: fn(u8, bool) -> bool) {
             let trigger = (event.kind == EV_KEY)
                 .then(|| usage_of_key(event.code))
                 .flatten();
-            if let Some(usage) = trigger {
-                if event.value == 2 || on_key(usage, event.value == 1) {
-                    continue;
-                }
+            if let Some(usage) = trigger
+                && (event.value == 2 || on_key(usage, event.value == 1))
+            {
+                continue;
             }
             if event.kind == EV_KEY || event.kind == EV_SYN {
                 forward.push((event.kind, event.code, event.value));
