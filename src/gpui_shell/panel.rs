@@ -1397,14 +1397,25 @@ impl PanelView {
                             })),
                     ))
                     .children(self.always_on_top_supported.then(|| {
-                        switch_row(
-                            "Always on top",
-                            Switch::new("always-on-top")
-                                .checked(self.always_on_top)
-                                .on_change(cx.listener(|this, enabled: &bool, window, cx| {
-                                    this.set_always_on_top(*enabled, window, cx);
-                                })),
-                        )
+                        let forced = super::tray::always_on_top_forced();
+                        let switch = Switch::new("always-on-top")
+                            .checked(self.always_on_top || forced)
+                            .disabled(forced)
+                            .on_change(cx.listener(|this, enabled: &bool, window, cx| {
+                                this.set_always_on_top(*enabled, window, cx);
+                            }));
+                        let switch = if forced {
+                            // Broken by hand: the tooltip does not wrap, and the
+                            // panel is narrower than one line of this.
+                            switch.tooltip(
+                                "Locked on: Hyprland's follow_mouse = 1\n\
+                                 moves focus on hover, so the panel\n\
+                                 stays open until you close it.",
+                            )
+                        } else {
+                            switch
+                        };
+                        switch_row("Always on top", switch)
                     }))
                     .child(switch_row(
                         "Hybrid mode",
