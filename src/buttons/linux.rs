@@ -155,15 +155,17 @@ fn side(bit: u8) -> u16 {
 fn press(devices: &mut Devices, action: Action, down: bool) {
     let mut order = match action {
         Action::Key(KeyAction { usage, modifiers }) => {
-            let Some(key) = keymap::linux_key(usage) else {
+            let key = keymap::linux_key(usage);
+            if key.is_none() && usage != 0 {
                 tracing::warn!(usage, "That key cannot be pressed by Bridge");
                 return;
-            };
+            }
             let mut order = keymap::linux_modifier_keys(modifiers);
-            order.push(key);
+            order.extend(key);
             order
         }
         Action::Media(usage) => keymap::linux_media_key(usage).into_iter().collect(),
+        Action::Macro(..) => return,
     };
     if !down {
         order.reverse();

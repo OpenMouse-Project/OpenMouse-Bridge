@@ -43,12 +43,13 @@ fn press(action: Action, down: bool) {
         tracing::warn!("Media keys cannot be pressed by Bridge on macOS yet");
         return;
     };
-    let Some(key) = keymap::mac_key(usage) else {
+    let key = keymap::mac_key(usage);
+    if key.is_none() && usage != 0 {
         tracing::warn!(usage, "That key cannot be pressed by Bridge");
         return;
-    };
+    }
     let mut order = keymap::mac_modifier_keys(modifiers);
-    order.push(key);
+    order.extend(key);
     if !down {
         order.reverse();
     }

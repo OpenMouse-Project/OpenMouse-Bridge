@@ -78,7 +78,7 @@ pub fn linux_media_key(usage: u16) -> Option<u16> {
 
 /// The Linux modifier keys a mask names (ctrl, shift, alt, meta), in the order they are pressed.
 pub fn linux_modifier_keys(modifiers: u8) -> Vec<u16> {
-    modifier_codes(modifiers, [29, 42, 56, 125])
+    modifier_codes(modifiers, [29, 42, 56, 125, 97, 54, 100, 126])
 }
 
 /// The macOS virtual keycode for a HID keyboard usage. Print Screen, Scroll
@@ -139,10 +139,10 @@ pub fn mac_key(usage: u8) -> Option<u16> {
 
 /// The macOS modifier keys a mask names (control, shift, option, command), in the order they are pressed.
 pub fn mac_modifier_keys(modifiers: u8) -> Vec<u16> {
-    modifier_codes(modifiers, [59, 56, 58, 55])
+    modifier_codes(modifiers, [59, 56, 58, 55, 62, 60, 61, 54])
 }
 
-fn modifier_codes(modifiers: u8, codes: [u16; 4]) -> Vec<u16> {
+fn modifier_codes(modifiers: u8, codes: [u16; 8]) -> Vec<u16> {
     codes
         .into_iter()
         .enumerate()
@@ -176,6 +176,7 @@ mod tests {
         assert_eq!(linux_media_key(0x01), None);
         assert_eq!(linux_modifier_keys(0b0101), [29, 56], "ctrl and alt");
         assert_eq!(linux_modifier_keys(0b1010), [42, 125], "shift and meta");
+        assert_eq!(linux_modifier_keys(0x40), [100], "right alt");
     }
 
     #[test]
@@ -193,6 +194,7 @@ mod tests {
         assert_eq!(mac_key(0x52), Some(126), "Up");
         assert_eq!(mac_key(0x46), None, "Print Screen has no Mac key");
         assert_eq!(mac_modifier_keys(0b1001), [59, 55], "control and command");
+        assert_eq!(mac_modifier_keys(0x40), [61], "right option");
         assert_eq!(mac_modifier_keys(0), Vec::<u16>::new());
     }
 

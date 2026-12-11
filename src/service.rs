@@ -98,10 +98,6 @@ fn prune_application_icons(
     });
 }
 
-/// How long a new active profile must persist before a switch notification
-/// fires, so rapid alt-tabbing does not spam notifications.
-const PROFILE_DEBOUNCE: Duration = Duration::from_millis(2500);
-
 /// How often Bridge reads mouse batteries itself, so low-battery alerts work
 /// without the control panel open. Each read spawns the native-hid helper.
 const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -264,6 +260,18 @@ fn resolve_profile_retaining(
                         && application.name.eq_ignore_ascii_case(&running.name)
                 }
         });
+        if application.activation == Some(config::LocalApplicationActivation::Focused) {
+            return focused
+                || applications.iter().any(|running| {
+                    running.foreground
+                        && tracked_games.iter().any(|game| {
+                            profile_matches_game(profile, game)
+                                && game.executables.iter().any(|executable| {
+                                    executable.eq_ignore_ascii_case(&running.executable)
+                                })
+                        })
+                });
+        }
         focused
             || tracked_games.iter().any(|game| {
                 active_games.contains(&game.name)
@@ -535,12 +543,11 @@ struct BridgeState {
     // Remembered mice whose receiver is plugged in but whose last native read
     // went unanswered: asleep, switched off or out of range.
     asleep: HashSet<String>,
-    // Debounced active-profile tracking for switch notifications.
+    // Active-profile tracking for switch notifications.
     active_profile_key: Option<String>,
     applied_profile: Option<ApplicationProfile>,
     native_automation_error: Option<String>,
     pending_native_restores: usize,
-    pending_profile: Option<(Option<String>, Instant)>,
     profile_seeded: bool,
     started_at: Instant,
     last_client_heartbeat: Option<Instant>,
@@ -842,7 +849,6 @@ impl BridgeService {
                 applied_profile: None,
                 native_automation_error: None,
                 pending_native_restores: 0,
-                pending_profile: None,
                 profile_seeded: false,
                 started_at: Instant::now(),
                 last_client_heartbeat: None,
@@ -1748,7 +1754,7 @@ impl BridgeService {
         let service = self.clone();
         tokio::spawn(async move {
             let mut detector = GameDetector::default();
-            let mut interval = tokio::time::interval(Duration::from_secs(3));
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
@@ -1826,29 +1832,14 @@ impl BridgeService {
                     // the right settings from a cold start, not only switches.
                     state.active_profile_key = current_key;
                     state.applied_profile = current.clone();
-                    state.pending_profile = None;
                     state.profile_seeded = true;
                     switch = Some((current, None, false));
-                } else if current_key == state.active_profile_key
-                    && current == state.applied_profile
+                } else if current_key != state.active_profile_key
+                    || current != state.applied_profile
                 {
-                    state.pending_profile = None;
-                } else {
-                    let ready = matches!(
-                        &state.pending_profile,
-                        Some((key, since)) if *key == current_key && since.elapsed() >= PROFILE_DEBOUNCE
-                    );
-                    let waiting =
-                        matches!(&state.pending_profile, Some((key, _)) if *key == current_key);
-                    if ready {
-                        state.active_profile_key = current_key;
-                        state.pending_profile = None;
-                        let previous =
-                            std::mem::replace(&mut state.applied_profile, current.clone());
-                        switch = Some((current, previous, true));
-                    } else if !waiting {
-                        state.pending_profile = Some((current_key, Instant::now()));
-                    }
+                    state.active_profile_key = current_key;
+                    let previous = std::mem::replace(&mut state.applied_profile, current.clone());
+                    switch = Some((current, previous, true));
                 }
                 let default = state.config.default_profile.clone();
                 // Read from the config each time: editing the active profile's
@@ -1863,6 +1854,7 @@ impl BridgeService {
                 drop(state);
                 let panel_connected = crate::hid::client_session_active();
                 service.buttons.update(desired_buttons);
+                crate::buttons::triggers::update(default.as_ref());
                 let outcome = service.reconcile_native().await;
                 if let Some((current, previous, true)) = switch
                     && let Some(message) = switch_message(
@@ -3021,6 +3013,32 @@ mod tests {
         disabled.enabled = false;
         config.profiles = vec![disabled];
         assert!(current_profile(&config, &game_key).is_none());
+    }
+
+    #[test]
+    fn a_focus_only_game_profile_holds_only_while_the_game_is_in_front() {
+        let mut profile = test_profile("My Game", "", Some(1600), None);
+        profile.application.executable = "mygame.exe".into();
+        profile.application.activation = Some(config::LocalApplicationActivation::Focused);
+        let config = BridgeConfig {
+            custom_games: vec![GameConfig {
+                name: "My Game".into(),
+                executables: vec!["mygame.exe".into(), "mygame-dx12.exe".into()],
+            }],
+            profiles: vec![profile],
+            ..BridgeConfig::default()
+        }
+        .normalized();
+        let running = &["My Game".into()];
+        let mut window = test_app("mygame-dx12", "", false);
+        assert!(
+            resolve_profile_retaining(&config, std::slice::from_ref(&window), running, &[], None)
+                .is_none()
+        );
+        window.foreground = true;
+        let active = resolve_profile_retaining(&config, &[window], running, &[], None)
+            .expect("the game is in front");
+        assert_eq!(active.settings.dpi, Some(1600));
     }
 
     #[test]
