@@ -5,6 +5,24 @@ the version in `Cargo.toml` and the release tag. The release workflow
 publishes the entry as the release notes and in `latest.json` (what Bridge's
 update check shows), and refuses to release a version without one.
 
+## 1.0.5
+
+### New
+
+- Read bluetooth mice through bluez.
+- Show dpi of mice without a battery.
+- Logitech macros and focus-only game profiles.
+
+### Fixes
+
+- Run the side-button listener while a control panel is open.
+- Read the Pulsar 4K Wireless Receiver natively.
+- Open only the config collection of Lamzu's CompX receivers.
+- Wrap the BlueZ battery reading in Some.
+- Exact-length feature I/O and persistent handle retry for 0x1d57 Beken devices on Windows.
+- Stop the battery search once its budget runs out.
+- Keep hyprland panel open on hover.
+
 ## 1.0.4
 
 ### Fixes
