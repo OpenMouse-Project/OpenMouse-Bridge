@@ -957,9 +957,44 @@ pub fn load_always_on_top() -> bool {
 }
 
 /// Whether the panel stays above other windows; it then also stays open when
-/// it loses focus.
+/// it loses focus. Always so where [`always_on_top_forced`].
 pub fn always_on_top() -> bool {
-    ALWAYS_ON_TOP.load(Ordering::Relaxed)
+    ALWAYS_ON_TOP.load(Ordering::Relaxed) || always_on_top_forced()
+}
+
+/// How long Hyprland's answer about focus following the mouse is reused: the
+/// settings ask on every frame, and the answer only changes on a config reload.
+#[cfg(target_os = "linux")]
+const FOCUS_FOLLOWS_MOUSE_TTL: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
+static FOCUS_FOLLOWS_MOUSE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
+/// Whether the panel has to stay open and on top whatever the setting says:
+/// the layer-shell panel under Hyprland with `input:follow_mouse = 1`, where
+/// merely moving the pointer over another window takes the panel's focus, so
+/// losing it says nothing about a click elsewhere. The layer-shell panel is
+/// already above other windows.
+pub fn always_on_top_forced() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if !layer_panel() {
+            return false;
+        }
+        let Ok(mut cached) = FOCUS_FOLLOWS_MOUSE.lock() else {
+            return linux::hyprland_focus_follows_mouse();
+        };
+        match *cached {
+            Some((at, follows)) if at.elapsed() < FOCUS_FOLLOWS_MOUSE_TTL => follows,
+            _ => {
+                let follows = linux::hyprland_focus_follows_mouse();
+                *cached = Some((Instant::now(), follows));
+                follows
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 pub fn set_always_on_top(window: &Window, on: bool) {

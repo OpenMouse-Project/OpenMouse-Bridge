@@ -220,6 +220,42 @@ pub(crate) fn x11_work_area() -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
     ))
 }
 
+/// Whether Hyprland moves keyboard focus to whatever window the pointer is
+/// over (`input:follow_mouse = 1`, its default). There the layer-shell panel
+/// loses focus as soon as the pointer crosses another window, so losing focus
+/// does not mean a click elsewhere. Asked on every call, through Hyprland's
+/// IPC socket, so a config reload is seen; false outside Hyprland.
+#[cfg(target_os = "linux")]
+pub(super) fn hyprland_focus_follows_mouse() -> bool {
+    hyprland_request("j/getoption input:follow_mouse")
+        .and_then(|reply| serde_json::from_str::<serde_json::Value>(&reply).ok())
+        .and_then(|option| option.get("int")?.as_i64())
+        == Some(1)
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_request(request: &str) -> Option<String> {
+    use std::{
+        io::{Read as _, Write as _},
+        os::unix::net::UnixStream,
+        path::PathBuf,
+    };
+    let signature = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let socket = PathBuf::from(runtime)
+        .join("hypr")
+        .join(signature)
+        .join(".socket.sock");
+    let mut stream = UnixStream::connect(socket).ok()?;
+    let timeout = Some(Duration::from_millis(200));
+    stream.set_read_timeout(timeout).ok()?;
+    stream.set_write_timeout(timeout).ok()?;
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).ok()?;
+    Some(reply)
+}
+
 /// Whether GPUI's Wayland display offers wlr-layer-shell (KWin, wlroots and
 /// most others do; GNOME's Mutter does not). Not Wayland: false.
 #[cfg(target_os = "linux")]
