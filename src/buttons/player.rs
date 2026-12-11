@@ -97,11 +97,13 @@ impl Player {
                 break;
             }
             let (event, _) = self.parts[self.phase][cursor];
-            self.held.retain(|usage| *usage != event.usage);
-            if event.down {
-                self.held.push(event.usage);
+            if event.down != self.held.contains(&event.usage) {
+                self.held.retain(|usage| *usage != event.usage);
+                if event.down {
+                    self.held.push(event.usage);
+                }
+                out.push(event);
             }
-            out.push(event);
             let next = cursor + 1;
             if next < self.parts[self.phase].len() {
                 self.cursor = Some(next);
@@ -337,6 +339,21 @@ mod tests {
         assert_eq!(ups, vec![ev(A, false), ev(B, false)]);
         assert_eq!(p.next_deadline(), None);
         assert!(run(&mut p, base, 300).is_empty());
+    }
+
+    #[test]
+    fn a_second_down_and_an_up_without_a_down_are_dropped() {
+        let base = Instant::now();
+        let steps = vec![
+            (ev(B, false), 0),
+            (ev(A, true), 0),
+            (ev(A, true), 5),
+            (ev(A, false), 5),
+            (ev(A, false), 5),
+        ];
+        let mut p = Player::new(steps, Mode::Once);
+        p.press(base);
+        assert_eq!(run(&mut p, base, 50), vec![ev(A, true), ev(A, false)]);
     }
 
     #[test]

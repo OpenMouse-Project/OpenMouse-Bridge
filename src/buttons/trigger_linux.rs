@@ -89,7 +89,7 @@ fn create_keyboard() -> std::io::Result<File> {
     Ok(file)
 }
 
-fn write_events(events: &[(u16, u16, i32)]) {
+fn pass_through_ready() -> bool {
     let mut keyboard = KEYBOARD.lock().unwrap_or_else(|e| e.into_inner());
     if keyboard.is_none() {
         match create_keyboard() {
@@ -98,12 +98,16 @@ fn write_events(events: &[(u16, u16, i32)]) {
                 if !WARNED.swap(true, Ordering::Relaxed) {
                     tracing::warn!(%error, "Could not create the keyboard that passes keys on past the macro trigger watch");
                 }
-                return;
             }
         }
     }
+    keyboard.is_some()
+}
+
+fn write_events(events: &[(u16, u16, i32)]) -> bool {
+    let mut keyboard = KEYBOARD.lock().unwrap_or_else(|e| e.into_inner());
     let Some(file) = keyboard.as_mut() else {
-        return;
+        return false;
     };
     for &(kind, code, value) in events {
         let event = InputEvent {
@@ -123,9 +127,10 @@ fn write_events(events: &[(u16, u16, i32)]) {
         };
         if file.write_all(bytes).is_err() {
             *keyboard = None;
-            return;
+            return false;
         }
     }
+    true
 }
 
 fn usage_of_key(code: u16) -> Option<u8> {
@@ -163,7 +168,21 @@ fn is_trigger_source(file: &File) -> bool {
         && has_bit(&keys, KEY_F13)
 }
 
-fn read_grabbed(mut file: File, on_key: fn(u8, bool) -> bool) {
+fn read_grabbed(file: File, on_key: fn(u8, bool) -> bool) {
+    let mut held = BTreeSet::new();
+    pass_keys_on(file, on_key, &mut held);
+    let mut ups: Vec<_> = held
+        .into_iter()
+        .filter(|code| !usage_of_key(*code).is_some_and(|usage| on_key(usage, false)))
+        .map(|code| (EV_KEY, code, 0))
+        .collect();
+    if !ups.is_empty() {
+        ups.push((EV_SYN, 0, 0));
+        write_events(&ups);
+    }
+}
+
+fn pass_keys_on(mut file: File, on_key: fn(u8, bool) -> bool, held: &mut BTreeSet<u16>) {
     let size = std::mem::size_of::<InputEvent>();
     let mut buffer = vec![0u8; size * 64];
     loop {
@@ -174,11 +193,18 @@ fn read_grabbed(mut file: File, on_key: fn(u8, bool) -> bool) {
         let mut forward = Vec::new();
         for chunk in buffer[..read].chunks_exact(size) {
             let event = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const InputEvent) };
+            if event.kind == EV_KEY {
+                if event.value == 0 {
+                    held.remove(&event.code);
+                } else {
+                    held.insert(event.code);
+                }
+            }
             let trigger = (event.kind == EV_KEY)
                 .then(|| usage_of_key(event.code))
                 .flatten();
             if let Some(usage) = trigger
-                && (event.value == 2 || on_key(usage, event.value == 1))
+                && on_key(usage, event.value != 0)
             {
                 continue;
             }
@@ -186,8 +212,8 @@ fn read_grabbed(mut file: File, on_key: fn(u8, bool) -> bool) {
                 forward.push((event.kind, event.code, event.value));
             }
         }
-        if forward.iter().any(|(kind, _, _)| *kind == EV_KEY) {
-            write_events(&forward);
+        if forward.iter().any(|(kind, _, _)| *kind == EV_KEY) && !write_events(&forward) {
+            return;
         }
     }
 }
@@ -195,7 +221,16 @@ fn read_grabbed(mut file: File, on_key: fn(u8, bool) -> bool) {
 pub fn watch(on_key: fn(u8, bool) -> bool) {
     std::thread::spawn(move || {
         let grabbed: std::sync::Arc<Mutex<BTreeSet<PathBuf>>> = Default::default();
+        let mut prepared = false;
         loop {
+            if !pass_through_ready() {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            if !prepared {
+                super::inject::prepare();
+                prepared = true;
+            }
             let nodes = std::fs::read_dir("/dev/input")
                 .into_iter()
                 .flatten()

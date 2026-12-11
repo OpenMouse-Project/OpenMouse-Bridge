@@ -208,9 +208,7 @@ pub(crate) fn can_press_alone(usage: u8) -> bool {
 }
 
 fn modifier_bit(usage: u8) -> Option<u8> {
-    (0xe0..=0xe7)
-        .contains(&usage)
-        .then(|| 1 << ((usage - 0xe0) % 4))
+    (0xe0..=0xe7).contains(&usage).then(|| 1 << (usage - 0xe0))
 }
 
 fn send_key(event: player::KeyEvent) {
@@ -297,11 +295,20 @@ pub fn media_virtual_key(usage: u16) -> Option<u16> {
 
 /// The modifier keys a mask names, in the order they are pressed.
 pub fn modifier_keys(modifiers: u8) -> Vec<u16> {
-    [(0x01, 0x11), (0x02, 0x10), (0x04, 0x12), (0x08, 0x5b)] // ctrl, shift, alt, win
-        .into_iter()
-        .filter(|(bit, _)| modifiers & bit != 0)
-        .map(|(_, vk)| vk)
-        .collect()
+    [
+        (0x01, 0x11),
+        (0x02, 0x10),
+        (0x04, 0x12),
+        (0x08, 0x5b),
+        (0x10, 0xa3),
+        (0x20, 0xa1),
+        (0x40, 0xa5),
+        (0x80, 0x5c),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| modifiers & bit != 0)
+    .map(|(_, vk)| vk)
+    .collect()
 }
 
 #[derive(Default)]
@@ -1037,6 +1044,11 @@ mod tests {
         assert_eq!(media_virtual_key(0xcd), Some(0xb3), "play / pause");
         assert_eq!(media_virtual_key(0x01), None);
         assert_eq!(modifier_keys(0b0101), [0x11, 0x12], "ctrl and alt");
+        assert_eq!(
+            modifier_keys(modifier_bit(0xe6).unwrap()),
+            [0xa5],
+            "right alt"
+        );
         assert_eq!(modifier_keys(0), Vec::<u16>::new());
     }
 }

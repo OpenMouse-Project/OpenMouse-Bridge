@@ -13,7 +13,42 @@ pub const KEYS: u8 = if cfg!(target_os = "macos") { 8 } else { 12 };
 
 type Triggers = BTreeMap<u8, Arc<MacroBody>>;
 
-static WATCHED: Mutex<Triggers> = Mutex::new(BTreeMap::new());
+struct Keys {
+    watched: Triggers,
+    down: BTreeMap<u8, bool>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Pass,
+    Consume,
+    Press(Arc<MacroBody>),
+    Release,
+}
+
+impl Keys {
+    fn judge(&mut self, usage: u8, down: bool) -> Verdict {
+        if !down {
+            return match self.down.remove(&usage) {
+                Some(true) => Verdict::Release,
+                _ => Verdict::Pass,
+            };
+        }
+        match self.down.get(&usage) {
+            Some(true) => return Verdict::Consume,
+            Some(false) => return Verdict::Pass,
+            None => {}
+        }
+        let body = self.watched.get(&usage).cloned();
+        self.down.insert(usage, body.is_some());
+        body.map_or(Verdict::Pass, Verdict::Press)
+    }
+}
+
+static STATE: Mutex<Keys> = Mutex::new(Keys {
+    watched: BTreeMap::new(),
+    down: BTreeMap::new(),
+});
 
 pub fn parse(snapshot: &Value) -> Triggers {
     snapshot
@@ -37,8 +72,8 @@ pub fn update(default: Option<&ApplicationProfile>) {
         .and_then(|profile| profile.settings.snapshot.as_ref())
         .map(parse)
         .unwrap_or_default();
-    let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
-    if *watched == next {
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if state.watched == next {
         return;
     }
     if let Some(engine) = ENGINE.get() {
@@ -47,26 +82,20 @@ pub fn update(default: Option<&ApplicationProfile>) {
     if !next.is_empty() {
         hook::install();
     }
-    *watched = next;
+    state.watched = next;
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
 fn on_key(usage: u8, down: bool) -> bool {
-    let body = WATCHED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&usage)
-        .cloned();
-    let Some(body) = body else {
-        return false;
-    };
-    let engine = ENGINE.get_or_init(|| Engine::start(super::send_key));
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let engine = || ENGINE.get_or_init(|| Engine::start(super::send_key));
     let slot = 0x100 + u16::from(usage);
-    if down {
-        engine.press(slot, body);
-    } else {
-        engine.release(slot);
+    match state.judge(usage, down) {
+        Verdict::Pass => return false,
+        Verdict::Consume => {}
+        Verdict::Press(body) => engine().press(slot, body),
+        Verdict::Release => engine().release(slot),
     }
     true
 }
@@ -159,6 +188,40 @@ mod tests {
         assert_eq!(parsed.keys().copied().collect::<Vec<_>>(), [F13]);
         assert_eq!(parsed[&F13].steps.len(), 2);
         assert!(parse(&json!({})).is_empty());
+    }
+
+    fn watching() -> (Keys, Arc<MacroBody>) {
+        let body = Arc::new(
+            MacroBody::parse(&json!({ "mode": "toggle", "steps": [{ "usage": 4, "down": true }] }))
+                .unwrap(),
+        );
+        let keys = Keys {
+            watched: [(F13, Arc::clone(&body))].into(),
+            down: BTreeMap::new(),
+        };
+        (keys, body)
+    }
+
+    #[test]
+    fn a_held_trigger_key_presses_its_macro_once() {
+        let (mut keys, body) = watching();
+        assert_eq!(keys.judge(F13, true), Verdict::Press(Arc::clone(&body)));
+        assert_eq!(keys.judge(F13, true), Verdict::Consume);
+        assert_eq!(keys.judge(F13, false), Verdict::Release);
+        assert_eq!(keys.judge(F13, true), Verdict::Press(body));
+    }
+
+    #[test]
+    fn a_key_keeps_its_treatment_until_it_comes_up() {
+        let (mut keys, body) = watching();
+        keys.judge(F13, true);
+        assert_eq!(keys.judge(F13 + 1, true), Verdict::Pass);
+        keys.watched = [(F13 + 1, body)].into();
+        assert_eq!(keys.judge(F13 + 1, true), Verdict::Pass);
+        assert_eq!(keys.judge(F13 + 1, false), Verdict::Pass);
+        assert_eq!(keys.judge(F13, true), Verdict::Consume);
+        assert_eq!(keys.judge(F13, false), Verdict::Release);
+        assert_eq!(keys.judge(F13, true), Verdict::Pass);
     }
 
     #[test]
