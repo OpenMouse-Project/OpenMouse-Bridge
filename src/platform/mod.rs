@@ -79,8 +79,8 @@ impl TrayBatteryStyle {
 /// Renders the tray battery display as an RGBA buffer in `ink`. Windows
 /// draws either the Segoe Fluent battery glyph or the percentage number in
 /// bold UI text, per `style`; other desktops get a simple monochrome
-/// fallback: a bold outline battery with the charge fill, no anti-aliasing
-/// (the style is ignored there).
+/// rendering without anti-aliasing: a bold outline battery with the charge
+/// fill, or the percentage as scaled pixel digits.
 #[cfg(not(target_os = "windows"))]
 pub fn battery_icon_rgba(
     percent: u8,
@@ -89,8 +89,10 @@ pub fn battery_icon_rgba(
     size: u32,
     ink: (u8, u8, u8),
 ) -> Result<(Vec<u8>, u32, u32)> {
-    let _ = style;
     let size = size.max(8);
+    if style == TrayBatteryStyle::Percentage {
+        return Ok((percentage_rgba(percent, size, ink), size, size));
+    }
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let mut put = |x0: u32, y0: u32, x1: u32, y1: u32| {
         for y in y0..y1.min(size) {
@@ -136,6 +138,105 @@ pub fn battery_icon_rgba(
         body_bottom - stroke,
     );
     Ok((rgba, size, size))
+}
+
+/// 3x5 pixel digits, one row per entry, the left column in bit 2.
+#[cfg(not(target_os = "windows"))]
+const DIGITS: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111],
+    [0b010, 0b110, 0b010, 0b010, 0b111],
+    [0b111, 0b001, 0b111, 0b100, 0b111],
+    [0b111, 0b001, 0b111, 0b001, 0b111],
+    [0b101, 0b101, 0b111, 0b001, 0b001],
+    [0b111, 0b100, 0b111, 0b001, 0b111],
+    [0b111, 0b100, 0b111, 0b101, 0b111],
+    [0b111, 0b001, 0b001, 0b001, 0b001],
+    [0b111, 0b101, 0b111, 0b101, 0b111],
+    [0b111, 0b101, 0b111, 0b001, 0b111],
+];
+
+/// The percentage alone as pixel digits, scaled up to the largest whole
+/// factor that fits the square icon and centred on it.
+#[cfg(not(target_os = "windows"))]
+fn percentage_rgba(percent: u8, size: u32, ink: (u8, u8, u8)) -> Vec<u8> {
+    let text = percent.min(100).to_string();
+    let count = text.len() as u32;
+    // Each digit is 3 pixels wide with 1 pixel between digits, 5 tall.
+    let units_wide = count * 4 - 1;
+    let scale = (size / units_wide).min(size / 5).max(1);
+    let x0 = size.saturating_sub(units_wide * scale) / 2;
+    let y0 = size.saturating_sub(5 * scale) / 2;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for (position, digit) in text.bytes().enumerate() {
+        let rows = DIGITS[usize::from(digit - b'0')];
+        for (row, bits) in rows.iter().enumerate() {
+            for column in 0..3u32 {
+                if bits & (0b100 >> column) == 0 {
+                    continue;
+                }
+                let left = x0 + (position as u32 * 4 + column) * scale;
+                let top = y0 + row as u32 * scale;
+                for y in top..(top + scale).min(size) {
+                    for x in left..(left + scale).min(size) {
+                        let index = ((y * size + x) * 4) as usize;
+                        rgba[index..index + 4].copy_from_slice(&[ink.0, ink.1, ink.2, u8::MAX]);
+                    }
+                }
+            }
+        }
+    }
+    rgba
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod percentage_tests {
+    use super::*;
+
+    fn lit(rgba: &[u8], size: u32) -> Vec<(u32, u32)> {
+        (0..size * size)
+            .filter(|i| rgba[(*i * 4 + 3) as usize] != 0)
+            .map(|i| (i % size, i / size))
+            .collect()
+    }
+
+    #[test]
+    fn percentage_draws_digits_not_the_battery_outline() {
+        let (digits, width, height) =
+            battery_icon_rgba(75, false, TrayBatteryStyle::Percentage, 22, (1, 2, 3)).unwrap();
+        let (glyph, ..) =
+            battery_icon_rgba(75, false, TrayBatteryStyle::Glyph, 22, (1, 2, 3)).unwrap();
+        assert_eq!((width, height), (22, 22));
+        assert_ne!(digits, glyph);
+        let (x, y) = lit(&digits, 22)[0];
+        let index = ((y * 22 + x) * 4) as usize;
+        assert_eq!(&digits[index..index + 4], &[1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn every_value_fits_inside_the_icon_and_is_centred() {
+        for size in [16, 22, 24, 32] {
+            for percent in 0..=100u8 {
+                let rgba = percentage_rgba(percent, size, (9, 9, 9));
+                assert_eq!(rgba.len(), (size * size * 4) as usize);
+                let pixels = lit(&rgba, size);
+                assert!(!pixels.is_empty(), "{percent}% at {size}px is blank");
+                let (min_x, max_x) = (
+                    pixels.iter().map(|p| p.0).min().unwrap(),
+                    pixels.iter().map(|p| p.0).max().unwrap(),
+                );
+                assert!(max_x < size);
+                assert!(min_x.abs_diff(size - 1 - max_x) <= size / 4 + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn values_above_one_hundred_are_clamped() {
+        assert_eq!(
+            percentage_rgba(250, 22, (1, 1, 1)),
+            percentage_rgba(100, 22, (1, 1, 1))
+        );
+    }
 }
 
 pub fn notify(summary: &str, body: &str) -> Result<()> {
