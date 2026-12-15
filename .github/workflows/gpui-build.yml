@@ -181,9 +181,11 @@ jobs:
       - name: Prepare native-hid (deps + bundled Node.js runtime)
         run: |
           set -euo pipefail
-          # Trim node-hid's non-Linux prebuilt bindings.
+          # Trim node-hid's non-Linux prebuilt bindings. Keep the hidraw one: on
+          # Linux node-hid loads HID_hidraw by default, and without it every
+          # background battery read through the Node helper fails.
           find native-hid/node_modules/node-hid/prebuilds -mindepth 1 -maxdepth 1 -type d \
-            ! -name HID-linux-x64 -exec rm -rf {} +
+            ! -name HID_hidraw-linux-x64 -exec rm -rf {} +
           curl -fsSL --retry 5 --retry-delay 5 --retry-max-time 120 "https://nodejs.org/dist/$NATIVE_HID_NODE_VERSION/node-$NATIVE_HID_NODE_VERSION-linux-x64.tar.xz" | tar -xJ
           mkdir -p native-hid/node/bin
           cp "node-$NATIVE_HID_NODE_VERSION-linux-x64/bin/node" native-hid/node/bin/node
