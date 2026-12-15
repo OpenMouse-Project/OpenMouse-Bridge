@@ -173,7 +173,7 @@ jobs:
         id: native-hid-cache
         with:
           path: native-hid/node_modules
-          key: native-hid-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native-hid/package.json', 'native-hid/package-lock.json') }}
+          key: native-hid-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native-hid/package.json', 'native-hid/package-lock.json') }}
       - name: Install native HID helper dependencies
         if: steps.native-hid-cache.outputs.cache-hit != 'true'
         run: npm ci --prefix native-hid --omit=dev
@@ -248,6 +248,7 @@ jobs:
           test -x squashfs-root/usr/bin/openmouse-bridge
           test -x squashfs-root/usr/bin/native-hid/node/bin/node
           test -f squashfs-root/usr/bin/native-hid/src/apply.mjs
+          test -f squashfs-root/usr/bin/native-hid/node_modules/node-hid/prebuilds/HID_hidraw-linux-x64/node-napi-v4.node
           test -f squashfs-root/usr/bin/DM-Sans-OFL.txt
           test -f squashfs-root/usr/share/metainfo/io.openmouse.bridge.appdata.xml
           test -f squashfs-root/usr/share/applications/io.openmouse.bridge.desktop
