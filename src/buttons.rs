@@ -679,6 +679,7 @@ fn execute(step: Step) {
 #[cfg(target_os = "windows")]
 mod inject {
     use std::{
+        collections::BTreeMap,
         mem::size_of,
         sync::{Mutex, PoisonError},
     };
@@ -696,6 +697,7 @@ mod inject {
     };
 
     static HELD: Mutex<HeldKeys> = Mutex::new(HeldKeys::new());
+    static SCANS: Mutex<BTreeMap<u16, u32>> = Mutex::new(BTreeMap::new());
 
     /// `SendInput` needs no setup.
     pub fn prepare() {}
@@ -759,24 +761,34 @@ mod inject {
         }
         let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
         for (vk, position) in order {
-            let id = position.map_or(vk, |scan| 0x100 | scan);
+            let scan = position.map_or_else(|| letter_scan(vk, down), u32::from);
+            let id = match scan {
+                1..=0xff => 0x100 | scan as u16,
+                _ => vk,
+            };
             // A modifier two held buttons share stays down until both are let go.
             if if down {
                 held.press(id)
             } else {
                 held.release(id)
             } {
-                send(&[key_input(vk, position, down)]);
+                send(&[key_input(vk, scan, down)]);
             }
         }
     }
 
-    fn key_input(vk: u16, position: Option<u16>, down: bool) -> INPUT {
+    fn letter_scan(vk: u16, down: bool) -> u32 {
+        let mut scans = SCANS.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = || unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+        if down {
+            *scans.entry(vk).or_insert_with(found)
+        } else {
+            scans.remove(&vk).unwrap_or_else(found)
+        }
+    }
+
+    fn key_input(vk: u16, scan: u32, down: bool) -> INPUT {
         // The scan code lets games that read it see the key.
-        let scan = position.map_or_else(
-            || unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-            u32::from,
-        );
         let (vk, scan, extended) = windows_key(vk, scan);
         let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
         if vk == 0 {

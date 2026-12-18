@@ -68,7 +68,7 @@ fn press(action: Action, down: bool) {
         return;
     }
     let mut order = keymap::mac_modifier_keys(modifiers);
-    order.extend(key.map(on_this_keyboard));
+    order.extend(key);
     if !down {
         order.reverse();
     }
@@ -82,7 +82,7 @@ fn press(action: Action, down: bool) {
         if !changes {
             continue;
         }
-        match CGEvent::new_keyboard_event(None, code, down) {
+        match CGEvent::new_keyboard_event(None, on_this_keyboard(code), down) {
             Some(event) => CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event)),
             None => tracing::warn!("macOS did not create the key event"),
         }
