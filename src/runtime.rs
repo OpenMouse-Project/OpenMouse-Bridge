@@ -374,7 +374,8 @@ fn run_server(
         let show_panel = !bridge_config.tray_hint_shown;
         let automatic_updates = bridge_config.automatic_updates;
         let origins = bridge_config.allowed_origins.clone();
-        let service = BridgeService::new(bridge_config, path.clone());
+        let service = BridgeService::new(bridge_config, path.clone())
+            .with_macro_library(config::macro_library_path()?);
         let notices = std::sync::Mutex::new(notices);
         service.on_notice(move |notice| {
             let _ = notices.lock().map(|sender| sender.send(notice));

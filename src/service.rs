@@ -18,6 +18,7 @@ use crate::{
     devices::{self, DeviceStore, KnownDevice},
     drivers::{self, NativeStatus},
     games::GameDetector,
+    macro_library::{self, MacroPayload},
     platform,
 };
 
@@ -499,6 +500,7 @@ type PanelListener = Arc<dyn Fn() + Send + Sync>;
 pub struct BridgeService {
     inner: Arc<RwLock<BridgeState>>,
     config_path: Arc<PathBuf>,
+    macro_library: Arc<std::sync::Mutex<PathBuf>>,
     notice_listener: Arc<std::sync::Mutex<Option<NoticeListener>>>,
     show_panel: Arc<std::sync::Mutex<Option<PanelListener>>>,
     buttons: Arc<crate::buttons::ButtonListener>,
@@ -854,6 +856,9 @@ impl BridgeService {
                 last_client_heartbeat: None,
                 device_mode: DeviceMode::Onboard,
             })),
+            macro_library: Arc::new(std::sync::Mutex::new(
+                config_path.with_file_name(macro_library::FILE),
+            )),
             config_path: Arc::new(config_path),
             notice_listener: Arc::default(),
             show_panel: Arc::default(),
@@ -861,6 +866,11 @@ impl BridgeService {
             native_automation: Arc::default(),
             battery_polling: Arc::default(),
         }
+    }
+
+    pub fn with_macro_library(mut self, path: PathBuf) -> Self {
+        self.macro_library = Arc::new(std::sync::Mutex::new(path));
+        self
     }
 
     /// Opens the tray panel. A second Bridge launch calls this over localhost
@@ -1309,6 +1319,24 @@ impl BridgeService {
             Ok(())
         })
         .await
+    }
+
+    fn macro_library(&self) -> std::sync::MutexGuard<'_, PathBuf> {
+        self.macro_library
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn macros(&self) -> Result<macro_library::SharedList> {
+        macro_library::list(&self.macro_library())
+    }
+
+    pub fn put_macro(&self, uid: &str, payload: &MacroPayload) -> Result<macro_library::Entry> {
+        macro_library::put(&self.macro_library(), uid, payload)
+    }
+
+    pub fn remove_macro(&self, uid: &str) -> Result<()> {
+        macro_library::remove(&self.macro_library(), uid)
     }
 
     /// Turns launch-at-login on the first time a release build runs; after

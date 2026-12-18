@@ -647,7 +647,7 @@ fn run(
 
 mod keymap;
 pub mod macros;
-mod player;
+pub(crate) mod player;
 #[cfg(target_os = "linux")]
 mod trigger_linux;
 #[cfg(target_os = "macos")]

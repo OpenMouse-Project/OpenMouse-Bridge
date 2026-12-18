@@ -1,7 +1,7 @@
 use std::{env, fs, path::PathBuf};
 
 use anyhow::{Context, Result};
-use directories::ProjectDirs;
+use directories::{BaseDirs, ProjectDirs};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_BATTERY_THRESHOLD: u8 = 20;
@@ -350,6 +350,15 @@ pub fn config_path() -> Result<PathBuf> {
     let dirs = ProjectDirs::from("io", "OpenMouse", "OpenMouse Bridge")
         .context("the operating system did not provide an application-data directory")?;
     Ok(dirs.config_dir().join("config.json"))
+}
+
+pub fn macro_library_path() -> Result<PathBuf> {
+    let dirs = BaseDirs::new()
+        .context("the operating system did not provide an application-data directory")?;
+    Ok(dirs
+        .config_dir()
+        .join("openmouse")
+        .join(crate::macro_library::FILE))
 }
 
 pub fn log_dir() -> Result<PathBuf> {
