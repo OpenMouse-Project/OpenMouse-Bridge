@@ -10,7 +10,9 @@ mod theme;
 mod tray;
 
 use std::{
+    cell::RefCell,
     panic::{self, AssertUnwindSafe},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -73,6 +75,7 @@ fn watch_stop_signals() {
                     }
                     if STOP_REQUESTED.swap(true, Ordering::SeqCst) {
                         // Asked again while still quitting: stop now.
+                        openmouse_bridge::buttons::triggers::shutdown();
                         std::process::exit(143);
                     }
                     tracing::info!("asked to stop; quitting");
@@ -94,6 +97,8 @@ pub fn run() -> Result<()> {
     else {
         return Ok(());
     };
+    let server = Rc::new(RefCell::new(server));
+    let quitting_server = Rc::clone(&server);
     let exit = ExitFlags::default();
     let app_exit = exit.clone();
     let gui_started = Instant::now();
@@ -102,6 +107,15 @@ pub fn run() -> Result<()> {
     // caught here so the relaunch below can run.
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         application().with_assets(assets::AllAssets).run(move |cx| {
+            if cfg!(target_os = "macos") {
+                cx.on_app_quit(move |_| {
+                    if let Err(error) = quitting_server.borrow_mut().stop() {
+                        tracing::error!(%error, "OpenMouse Bridge failed");
+                    }
+                    async {}
+                })
+                .detach();
+            }
             init(cx);
             theme::apply(cx);
             crate::runtime::configure_tray_only_application();
@@ -358,7 +372,7 @@ pub fn run() -> Result<()> {
         });
     }));
 
-    let stopped = server.stop();
+    let stopped = server.borrow_mut().stop();
     if let Err(payload) = &outcome {
         tracing::error!(error = %panic_message(payload), "the GPUI shell panicked");
     }

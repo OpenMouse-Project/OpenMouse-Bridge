@@ -61,7 +61,8 @@ async fn main() {
 async fn run() -> Result<()> {
     let (config, path) = config::load_with_catalog().await?;
     let origins = config.allowed_origins.clone();
-    let service = BridgeService::new(config, path.clone());
+    let service =
+        BridgeService::new(config, path.clone()).with_macro_library(config::macro_library_path()?);
     // Headless mode has no status window, but the web app still fetches
     // application icons over the API, so always keep them extracted.
     service.start_game_monitor(Arc::new(AtomicBool::new(true)));

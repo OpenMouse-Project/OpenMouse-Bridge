@@ -48,6 +48,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(15);
 pub struct KeyAction {
     pub usage: u8,
     pub modifiers: u8,
+    pub position: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,7 +114,12 @@ impl Assignments {
                     u8::try_from(action.get("modifiers").and_then(Value::as_u64).unwrap_or(0))
                         .ok()
                         .filter(|modifiers| *modifiers <= 0x0f)?;
-                Action::Key(KeyAction { usage, modifiers })
+                let position = action.get("position") == Some(&Value::Bool(true));
+                Action::Key(KeyAction {
+                    usage,
+                    modifiers,
+                    position,
+                })
             };
             actions.insert(bit, action);
         }
@@ -216,10 +222,12 @@ fn send_key(event: player::KeyEvent) {
         Some(bit) => KeyAction {
             usage: 0,
             modifiers: bit,
+            position: true,
         },
         None => KeyAction {
             usage: event.usage,
             modifiers: 0,
+            position: true,
         },
     });
     execute(if event.down {
@@ -274,9 +282,26 @@ pub fn virtual_key(usage: u8) -> Option<u16> {
         0x50 => 0x25,                                  // Left
         0x51 => 0x28,                                  // Down
         0x52 => 0x26,                                  // Up
+        0x64 => 0xe2,                                  // < (VK_OEM_102)
         0x68..=0x73 => 0x7c + u16::from(usage - 0x68), // F13-F24
         _ => return None,
     })
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn scan_code(usage: u8) -> Option<u16> {
+    matches!(usage, 0x04..=0x27 | 0x2d..=0x38 | 0x64)
+        .then(|| keymap::linux_key(usage))
+        .flatten()
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_key(vk: u16, scan: u32) -> (u16, u16, bool) {
+    if scan == 0 || scan >> 8 == 0xe1 {
+        return (vk, 0, false);
+    }
+    let navigation = matches!(vk, 0x21..=0x28 | 0x2d | 0x2e);
+    (0, (scan & 0xff) as u16, navigation || scan >> 8 == 0xe0)
 }
 
 /// The Windows virtual-key code for a HID consumer usage (media key).
@@ -562,6 +587,7 @@ fn run(
         Step::Up(Action::Macro(bit, _)) => engine.release(u16::from(bit)),
         step => execute(step),
     };
+    let mut assigned = first;
     let mut held = 0u8;
     // What each held button does, from the moment it went down, so a key that was
     // pressed is the key that is released even if the profile changed while it was held.
@@ -570,9 +596,13 @@ fn run(
         if !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             break;
         }
-        match incoming.recv_timeout(Duration::from_millis(100)) {
+        let event = incoming.recv_timeout(Duration::from_millis(100));
+        let now = current(shared);
+        engine.stop_changed(0, &assigned.actions, &now.actions);
+        assigned = now;
+        match event {
             Ok(Event::Buttons(mask)) => {
-                for step in transitions(&mut in_use, &current(shared), held, mask) {
+                for step in transitions(&mut in_use, &assigned, held, mask) {
                     tracing::info!(mask, ?step, "Acting on a mouse button");
                     act(step);
                 }
@@ -596,7 +626,7 @@ fn run(
 
     // Let go of anything still held, then close stdin: the helper stops the
     // events and puts the mouse back in the mode it was in.
-    for step in transitions(&mut in_use, &current(shared), held, 0) {
+    for step in transitions(&mut in_use, &assigned, held, 0) {
         act(step);
     }
     drop(engine);
@@ -617,7 +647,7 @@ fn run(
 
 mod keymap;
 pub mod macros;
-mod player;
+pub(crate) mod player;
 #[cfg(target_os = "linux")]
 mod trigger_linux;
 #[cfg(target_os = "macos")]
@@ -654,6 +684,7 @@ fn execute(step: Step) {
 #[cfg(target_os = "windows")]
 mod inject {
     use std::{
+        collections::BTreeMap,
         mem::size_of,
         sync::{Mutex, PoisonError},
     };
@@ -666,10 +697,12 @@ mod inject {
     use windows_sys::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 
     use super::{
-        Action, BACK, HeldKeys, KeyAction, Step, media_virtual_key, modifier_keys, virtual_key,
+        Action, BACK, HeldKeys, KeyAction, Step, media_virtual_key, modifier_keys, scan_code,
+        virtual_key, windows_key,
     };
 
     static HELD: Mutex<HeldKeys> = Mutex::new(HeldKeys::new());
+    static SCANS: Mutex<BTreeMap<u16, u32>> = Mutex::new(BTreeMap::new());
 
     /// `SendInput` needs no setup.
     pub fn prepare() {}
@@ -722,41 +755,59 @@ mod inject {
             tracing::warn!(usage = action.usage, "That key cannot be pressed by Bridge");
             return;
         }
-        let mut order = modifier_keys(action.modifiers);
-        order.extend(key);
+        let position = scan_code(action.usage).filter(|_| action.position);
+        let mut order: Vec<_> = modifier_keys(action.modifiers)
+            .into_iter()
+            .map(|vk| (vk, None))
+            .collect();
+        order.extend(key.map(|vk| (vk, position)));
         if !down {
             order.reverse();
         }
         let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-        for vk in order {
+        for (vk, position) in order {
+            let scan = position.map_or_else(|| letter_scan(vk, down), u32::from);
+            let id = match scan {
+                1..=0xff => 0x100 | scan as u16,
+                _ => vk,
+            };
             // A modifier two held buttons share stays down until both are let go.
             if if down {
-                held.press(vk)
+                held.press(id)
             } else {
-                held.release(vk)
+                held.release(id)
             } {
-                send(&[key_input(vk, down)]);
+                send(&[key_input(vk, scan, down)]);
             }
         }
     }
 
-    fn key_input(vk: u16, down: bool) -> INPUT {
-        // The scan code lets games that read it see the key; the high byte
-        // 0xE0 marks an extended key (arrows, Insert, Home, ...).
-        let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+    fn letter_scan(vk: u16, down: bool) -> u32 {
+        let mut scans = SCANS.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = || unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+        if down {
+            *scans.entry(vk).or_insert_with(found)
+        } else {
+            scans.remove(&vk).unwrap_or_else(found)
+        }
+    }
+
+    fn key_input(vk: u16, scan: u32, down: bool) -> INPUT {
+        // The scan code lets games that read it see the key.
+        let (vk, scan, extended) = windows_key(vk, scan);
         let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
-        if scan != 0 {
+        if vk == 0 {
             flags |= KEYEVENTF_SCANCODE;
         }
-        if scan >> 8 == 0xe0 {
+        if extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: if scan != 0 { 0 } else { vk },
-                    wScan: (scan & 0xff) as u16,
+                    wVk: vk,
+                    wScan: scan,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
@@ -837,7 +888,16 @@ mod tests {
             device: "Mouse".into(),
             actions: keys
                 .iter()
-                .map(|&(bit, usage, modifiers)| (bit, Action::Key(KeyAction { usage, modifiers })))
+                .map(|&(bit, usage, modifiers)| {
+                    (
+                        bit,
+                        Action::Key(KeyAction {
+                            usage,
+                            modifiers,
+                            position: false,
+                        }),
+                    )
+                })
                 .collect(),
             require_host: false,
         }
@@ -864,6 +924,7 @@ mod tests {
             Action::Key(KeyAction {
                 usage,
                 modifiers: 0,
+                position: false,
             })
         };
         let mut held = HeldButtons::new();
@@ -908,14 +969,16 @@ mod tests {
             parsed.actions[&FRONT],
             Action::Key(KeyAction {
                 usage: 104,
-                modifiers: 0
+                modifiers: 0,
+                position: false,
             })
         );
         assert_eq!(
             parsed.actions[&BACK],
             Action::Key(KeyAction {
                 usage: 4,
-                modifiers: 3
+                modifiers: 3,
+                position: false,
             })
         );
     }
@@ -988,6 +1051,7 @@ mod tests {
         let action = Action::Key(KeyAction {
             usage: 0x68,
             modifiers: 0,
+            position: false,
         });
         assert_eq!(steps(&assigned, 0, FRONT), [Step::Down(action.clone())]);
         assert_eq!(
@@ -1021,10 +1085,53 @@ mod tests {
                 Step::SideDown(BACK),
                 Step::Down(Action::Key(KeyAction {
                     usage: 0x68,
-                    modifiers: 0
+                    modifiers: 0,
+                    position: false,
                 }))
             ]
         );
+    }
+
+    #[test]
+    fn a_shortcut_goes_by_letter_unless_it_was_recorded_by_position() {
+        let saved = profile(
+            "Logitech:Mouse",
+            json!({"hostButtons": {
+                "8": {"key": 29, "modifiers": 1},
+                "16": {"key": 28, "modifiers": 1, "position": true}
+            }}),
+        );
+        let parsed = Assignments::from_profile(&saved, false).unwrap();
+        let key = |usage, position| {
+            Action::Key(KeyAction {
+                usage,
+                modifiers: 1,
+                position,
+            })
+        };
+        assert_eq!(parsed.actions[&8], key(29, false));
+        assert_eq!(parsed.actions[&16], key(28, true));
+    }
+
+    #[test]
+    fn navigation_keys_are_not_sent_as_the_number_pad() {
+        assert_eq!(windows_key(0x25, 0x4b), (0, 0x4b, true), "Left");
+        assert_eq!(windows_key(0x2e, 0x53), (0, 0x53, true), "Delete");
+        assert_eq!(windows_key(0xa3, 0xe01d), (0, 0x1d, true), "right Ctrl");
+        assert_eq!(windows_key(0x13, 0xe11d), (0x13, 0, false), "Pause");
+        assert_eq!(windows_key(0x41, 0x1e), (0, 0x1e, false), "A");
+        assert_eq!(windows_key(0xff, 0), (0xff, 0, false), "no scan code");
+    }
+
+    #[test]
+    fn typing_keys_go_by_their_position_so_the_layout_does_not_move_them() {
+        assert_eq!(scan_code(0x1c), Some(0x15), "Y, Z on a German board");
+        assert_eq!(scan_code(0x1d), Some(0x2c), "Z, Y on a German board");
+        assert_eq!(scan_code(0x2d), Some(0x0c), "-, ß on a German board");
+        assert_eq!(scan_code(0x38), Some(0x35), "/, - on a German board");
+        assert_eq!(scan_code(0x64), Some(0x56), "< beside the left Shift");
+        assert_eq!(scan_code(0x28), None, "Enter");
+        assert_eq!(scan_code(0x3a), None, "F1");
     }
 
     #[test]

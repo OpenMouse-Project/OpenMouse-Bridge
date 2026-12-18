@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use serde_json::Value;
@@ -10,12 +10,15 @@ use crate::config::ApplicationProfile;
 
 pub const F13: u8 = 0x68;
 pub const KEYS: u8 = if cfg!(target_os = "macos") { 8 } else { 12 };
+const FIRST_SLOT: u16 = 0x100;
 
 type Triggers = BTreeMap<u8, Arc<MacroBody>>;
 
 struct Keys {
     watched: Triggers,
     down: BTreeMap<u8, bool>,
+    engine: Option<Engine>,
+    stopped: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -48,6 +51,8 @@ impl Keys {
 static STATE: Mutex<Keys> = Mutex::new(Keys {
     watched: BTreeMap::new(),
     down: BTreeMap::new(),
+    engine: None,
+    stopped: false,
 });
 
 pub fn parse(snapshot: &Value) -> Triggers {
@@ -73,11 +78,11 @@ pub fn update(default: Option<&ApplicationProfile>) {
         .map(parse)
         .unwrap_or_default();
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    if state.watched == next {
+    if state.stopped || state.watched == next {
         return;
     }
-    if let Some(engine) = ENGINE.get() {
-        engine.stop_all();
+    if let Some(engine) = &state.engine {
+        engine.stop_changed(FIRST_SLOT, &state.watched, &next);
     }
     if !next.is_empty() {
         hook::install();
@@ -85,17 +90,31 @@ pub fn update(default: Option<&ApplicationProfile>) {
     state.watched = next;
 }
 
-static ENGINE: OnceLock<Engine> = OnceLock::new();
+pub fn shutdown() {
+    let engine = {
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        state.stopped = true;
+        state.watched.clear();
+        state.engine.take()
+    };
+    drop(engine);
+}
 
 fn on_key(usage: u8, down: bool) -> bool {
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    let engine = || ENGINE.get_or_init(|| Engine::start(super::send_key));
-    let slot = 0x100 + u16::from(usage);
+    let slot = FIRST_SLOT + u16::from(usage);
     match state.judge(usage, down) {
         Verdict::Pass => return false,
         Verdict::Consume => {}
-        Verdict::Press(body) => engine().press(slot, body),
-        Verdict::Release => engine().release(slot),
+        Verdict::Press(body) => state
+            .engine
+            .get_or_insert_with(|| Engine::start(super::send_key))
+            .press(slot, body),
+        Verdict::Release => {
+            if let Some(engine) = &state.engine {
+                engine.release(slot);
+            }
+        }
     }
     true
 }
@@ -198,6 +217,8 @@ mod tests {
         let keys = Keys {
             watched: [(F13, Arc::clone(&body))].into(),
             down: BTreeMap::new(),
+            engine: None,
+            stopped: false,
         };
         (keys, body)
     }
@@ -222,6 +243,34 @@ mod tests {
         assert_eq!(keys.judge(F13, true), Verdict::Consume);
         assert_eq!(keys.judge(F13, false), Verdict::Release);
         assert_eq!(keys.judge(F13, true), Verdict::Pass);
+    }
+
+    #[test]
+    fn shutting_down_releases_a_running_macro_and_keeps_the_triggers_off() {
+        static SENT: Mutex<Vec<(u8, bool)>> = Mutex::new(Vec::new());
+        let profile: ApplicationProfile = serde_json::from_value(json!({
+            "application": { "name": "Default", "executable": "", "path": "" },
+            "device": { "id": "Logitech:Mouse", "name": "Mouse" },
+            "settings": { "snapshot": { "triggerMacros": { "104": {
+                "mode": "toggle",
+                "delays": "after",
+                "steps": [{ "usage": 4, "down": true, "delay": 60_000 }, { "usage": 4, "down": false }],
+            } } } },
+        }))
+        .unwrap();
+        {
+            let mut state = STATE.lock().unwrap();
+            state.watched = parse(profile.settings.snapshot.as_ref().unwrap());
+            state.engine = Some(Engine::start(|event| {
+                SENT.lock().unwrap().push((event.usage, event.down));
+            }));
+        }
+        assert!(on_key(F13, true));
+        assert!(on_key(F13, false));
+        shutdown();
+        assert_eq!(*SENT.lock().unwrap(), [(4, true), (4, false)]);
+        update(Some(&profile));
+        assert!(STATE.lock().unwrap().watched.is_empty());
     }
 
     #[test]

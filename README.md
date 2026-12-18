@@ -245,6 +245,19 @@ enumeration details.
   no game-specific profile is active.
 - `GET /v1/profiles` reads saved application profiles; `PUT /v1/profiles`
   replaces and persists them.
+- `GET /v1/macros` answers `{ list, macros }` with the macros shared with OpenMouse
+  Desktop; `list` changes when the file was lost or rebuilt. They live in
+  Desktop's own `openmouse/shared-macros.json` (in `%APPDATA%`, `~/.config` or
+  `~/Library/Application Support`), which is read again for every request.
+  Macros of an older Desktop join them once the current one has started.
+- `PUT /v1/macros/{uid}` accepts
+  `{ name, mode, steps: [{ key, down, delay }], hold, release }`, creates or
+  replaces one macro and answers with the stored entry; `mode` is `once`,
+  `hold`, `toggle` or `sequence`. A macro made in Desktop has no `uid` and is
+  addressed by its `id`. Limits: 500 macros, 1000 steps per macro, delays up to
+  60000 ms, names up to 100 characters. `DELETE /v1/macros/{uid}` removes one
+  and succeeds when there is none. Invalid input returns 400; a file that
+  cannot be parsed returns 500 and is never overwritten.
 - `PUT /v1/battery` accepts `{ deviceId, deviceName, percent, charging }` and
   applies the notification threshold and cooldown.
 - `DELETE /v1/battery/{deviceId}` forgets a cached battery report. Stale reports

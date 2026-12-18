@@ -37,9 +37,28 @@ pub fn execute(step: Step) {
     }
 }
 
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn LMGetKbdType() -> u8;
+    fn KBGetLayoutType(keyboard_type: i16) -> u32;
+}
+
+fn on_this_keyboard(code: u16) -> u16 {
+    let layout = unsafe { KBGetLayoutType(i16::from(LMGetKbdType())) };
+    let iso = layout == u32::from_be_bytes(*b"ISO ");
+    if iso && matches!(code, 10 | 50) {
+        60 - code
+    } else {
+        code
+    }
+}
+
 /// Modifiers go down before the key and come up after it.
 fn press(action: Action, down: bool) {
-    let Action::Key(KeyAction { usage, modifiers }) = action else {
+    let Action::Key(KeyAction {
+        usage, modifiers, ..
+    }) = action
+    else {
         tracing::warn!("Media keys cannot be pressed by Bridge on macOS yet");
         return;
     };
@@ -63,7 +82,7 @@ fn press(action: Action, down: bool) {
         if !changes {
             continue;
         }
-        match CGEvent::new_keyboard_event(None, code, down) {
+        match CGEvent::new_keyboard_event(None, on_this_keyboard(code), down) {
             Some(event) => CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event)),
             None => tracing::warn!("macOS did not create the key event"),
         }

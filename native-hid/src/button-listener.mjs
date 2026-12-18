@@ -21,11 +21,13 @@ import { createInterface } from "node:readline";
 
 import { BRAND_DRIVERS, brandKey } from "./brands.mjs";
 import { candidateDevices } from "./hid-device-adapter.mjs";
+import { watchHostMode } from "./host-watch.mjs";
 
 const EXIT_OK = 0;
 const EXIT_FAILED = 1;
 const EXIT_NO_DRIVER = 3;
 const STEP_TIMEOUT_MS = 3000;
+const STOP_WATCH_TIMEOUT_MS = 1000;
 
 const emit = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 
@@ -45,7 +47,7 @@ async function probe(device, candidate) {
   try {
     await withTimeout(client.open(), STEP_TIMEOUT_MS, `${candidate.exportName}.open()`);
     const status = await withTimeout(client.readStatus(), STEP_TIMEOUT_MS, `${candidate.exportName}.readStatus()`);
-    return { client, status };
+    return { client, status, device };
   } catch (error) {
     await device.close().catch(() => undefined);
     throw error;
@@ -107,7 +109,7 @@ async function main(input) {
   process.on("SIGTERM", onStop);
   process.on("SIGINT", onStop);
 
-  const { client, status } = await findClient(entry, typeof input.device === "string" ? input.device.trim() : "");
+  const { client, status, device } = await findClient(entry, typeof input.device === "string" ? input.device.trim() : "");
   if (stopRequested || process.stdin.readableEnded) {
     // Nothing has been changed on the mouse yet.
     await client.close().catch(() => undefined);
@@ -124,11 +126,13 @@ async function main(input) {
   }
   let changedMode = false;
   let stopping = false;
+  let stopWatching = async () => undefined;
 
   // `code` is how the helper ends: a failed start is a failure, not a clean stop.
   async function shutdown(code = EXIT_OK) {
     if (stopping) return;
     stopping = true;
+    await withTimeout(stopWatching(), STOP_WATCH_TIMEOUT_MS, "stopWatching").catch(() => undefined);
     await withTimeout(client.stopButtonListener(), STEP_TIMEOUT_MS, "stopButtonListener").catch(() => undefined);
     if (changedMode) {
       await withTimeout(client.setOnboardMode(priorMode), STEP_TIMEOUT_MS, "setOnboardMode").catch(() => undefined);
@@ -149,6 +153,9 @@ async function main(input) {
       changedMode = true;
       await withTimeout(client.setOnboardMode("Host"), STEP_TIMEOUT_MS, "setOnboardMode");
     }
+    const takesOver = input.requireHost !== true && priorMode !== "Unknown";
+    const letGo = () => emit({ event: "buttons", mask: 0 });
+    stopWatching = await withTimeout(watchHostMode(client, device, takesOver, letGo), STEP_TIMEOUT_MS, "watchHostMode");
     client.onButtonChange((mask) => emit({ event: "buttons", mask }));
     const buttons = await withTimeout(client.startButtonListener(), STEP_TIMEOUT_MS, "startButtonListener");
     // A stop that came in while switching modes: put the mouse back now.

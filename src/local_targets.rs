@@ -374,7 +374,7 @@ pub fn canonicalize_profile(
     Ok(())
 }
 
-fn invalid<T>(message: &str) -> Result<T> {
+pub(crate) fn invalid<T>(message: &str) -> Result<T> {
     Err(InvalidInput(message.into()).into())
 }
 
