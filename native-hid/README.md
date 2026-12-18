@@ -87,6 +87,9 @@ the side buttons of a Logitech mouse, Bridge (`src/buttons.rs`) starts it with
 on an onboard one, turns the mouse's button events on, and prints
 `{"event": "buttons", "mask": 16}` lines; Bridge presses the assigned key. Closing
 stdin stops it: the events go off and the mouse returns to the mode it was in.
+A mouse that comes back on an onboard profile after it was switched off or slept is
+put on Host again (`host-watch.mjs`), unless the mode was changed while it was awake
+or the request has `"requireHost": true`.
 It needs an `@openmouse/protocol` release that has `startButtonListener`.
 
 ## Exit code contract (Bridge depends on this - see `src/drivers/native_hid.rs`)

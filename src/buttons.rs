@@ -587,6 +587,7 @@ fn run(
         Step::Up(Action::Macro(bit, _)) => engine.release(u16::from(bit)),
         step => execute(step),
     };
+    let mut assigned = first;
     let mut held = 0u8;
     // What each held button does, from the moment it went down, so a key that was
     // pressed is the key that is released even if the profile changed while it was held.
@@ -595,9 +596,13 @@ fn run(
         if !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             break;
         }
-        match incoming.recv_timeout(Duration::from_millis(100)) {
+        let event = incoming.recv_timeout(Duration::from_millis(100));
+        let now = current(shared);
+        engine.stop_changed(0, &assigned.actions, &now.actions);
+        assigned = now;
+        match event {
             Ok(Event::Buttons(mask)) => {
-                for step in transitions(&mut in_use, &current(shared), held, mask) {
+                for step in transitions(&mut in_use, &assigned, held, mask) {
                     tracing::info!(mask, ?step, "Acting on a mouse button");
                     act(step);
                 }
@@ -621,7 +626,7 @@ fn run(
 
     // Let go of anything still held, then close stdin: the helper stops the
     // events and puts the mouse back in the mode it was in.
-    for step in transitions(&mut in_use, &current(shared), held, 0) {
+    for step in transitions(&mut in_use, &assigned, held, 0) {
         act(step);
     }
     drop(engine);

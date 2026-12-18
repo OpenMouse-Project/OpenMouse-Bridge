@@ -18,7 +18,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use openmouse_bridge::{
-    BRIDGE_PORT, api, config, platform,
+    BRIDGE_PORT, api,
+    buttons::triggers,
+    config, platform,
     service::{BridgeService, BridgeSnapshot, Notice},
     updater::{self, UpdateInfo},
 };
@@ -52,7 +54,7 @@ fn gui_available() -> bool {
 /// Serves the Bridge runtime without a window: drains notices as native
 /// notifications, applies update restarts, and blocks on Ctrl-C.
 fn run_headless(
-    server: BackgroundServer,
+    mut server: BackgroundServer,
     snapshots: Receiver<BridgeSnapshot>,
     commands: tokio_mpsc::UnboundedSender<BridgeCommand>,
     updates: Receiver<UpdateEvent>,
@@ -228,18 +230,18 @@ impl BackgroundServer {
                 outcome
             })
             .context("could not start the Bridge runtime")?;
+        let mut server = Self {
+            shutdown: Some(shutdown_tx),
+            thread: Some(thread),
+        };
 
         match ready_rx.recv_timeout(Duration::from_secs(15)) {
             Ok(Ok(Startup::AlreadyRunning)) => {
-                let _ = shutdown_tx.send(());
-                let _ = thread.join();
+                let _ = server.stop();
                 Ok(None)
             }
             Ok(Ok(Startup::Serving { show_panel })) => Ok(Some((
-                Self {
-                    shutdown: Some(shutdown_tx),
-                    thread: Some(thread),
-                },
+                server,
                 snapshots,
                 command_tx,
                 updates,
@@ -247,19 +249,18 @@ impl BackgroundServer {
                 show_panel,
             ))),
             Ok(Err(error)) => {
-                let _ = shutdown_tx.send(());
-                let _ = thread.join();
+                let _ = server.stop();
                 Err(anyhow!(error))
             }
             Err(error) => {
-                let _ = shutdown_tx.send(());
-                let _ = thread.join();
+                let _ = server.stop();
                 Err(anyhow!("Bridge did not become ready: {error}"))
             }
         }
     }
 
-    pub(crate) fn stop(mut self) -> Result<()> {
+    pub(crate) fn stop(&mut self) -> Result<()> {
+        triggers::shutdown();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }

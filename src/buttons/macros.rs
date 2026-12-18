@@ -97,7 +97,7 @@ fn after_order(steps: &[MacroStep]) -> Vec<MacroStep> {
 enum Message {
     Press(u16, Arc<MacroBody>),
     Release(u16),
-    StopAll,
+    Stop(u16),
     Quit,
 }
 
@@ -124,8 +124,17 @@ impl Engine {
         let _ = self.tx.send(Message::Release(slot));
     }
 
-    pub fn stop_all(&self) {
-        let _ = self.tx.send(Message::StopAll);
+    pub fn stop_changed<T: PartialEq>(
+        &self,
+        first_slot: u16,
+        before: &BTreeMap<u8, T>,
+        now: &BTreeMap<u8, T>,
+    ) {
+        for (key, action) in before {
+            if now.get(key) != Some(action) {
+                let _ = self.tx.send(Message::Stop(first_slot + u16::from(*key)));
+            }
+        }
     }
 }
 
@@ -170,14 +179,16 @@ fn run(rx: &mpsc::Receiver<Message>, send: fn(KeyEvent)) {
                     player.release(now);
                 }
             }
-            Some(Message::StopAll | Message::Quit) => {
+            Some(Message::Stop(slot)) => {
+                if let Some((_, mut player)) = players.remove(&slot) {
+                    player.stop().into_iter().for_each(send);
+                }
+            }
+            Some(Message::Quit) => {
                 for (_, player) in players.values_mut() {
                     player.stop().into_iter().for_each(send);
                 }
-                players.clear();
-                if matches!(message, Some(Message::Quit)) {
-                    return;
-                }
+                return;
             }
             None => {}
         }
@@ -281,6 +292,40 @@ mod tests {
         assert_eq!(
             sent.iter().filter(|e| e.down).count(),
             sent.iter().filter(|e| !e.down).count()
+        );
+    }
+
+    #[test]
+    fn a_running_macro_stops_when_its_own_button_changes_and_the_others_run_on() {
+        static SENT: Mutex<Vec<(u8, bool)>> = Mutex::new(Vec::new());
+        let toggle = |usage: u8| {
+            let steps = json!([{ "usage": usage, "down": true, "delay": 60_000 }, { "usage": usage, "down": false }]);
+            let body = json!({ "mode": "toggle", "delays": "after", "steps": steps });
+            Arc::new(MacroBody::parse(&body).unwrap())
+        };
+        let engine = Engine::start(|event| SENT.lock().unwrap().push((event.usage, event.down)));
+        let before = BTreeMap::from([(8, toggle(4)), (16, toggle(5))]);
+        for (button, body) in &before {
+            engine.press(u16::from(*button), Arc::clone(body));
+        }
+        let saved_again = BTreeMap::from([(8, toggle(4)), (16, toggle(5))]);
+        engine.stop_changed(0, &before, &saved_again);
+        engine.press(1, toggle(6));
+        engine.stop_changed(0, &before, &BTreeMap::from([(16, toggle(5))]));
+        engine.press(2, toggle(7));
+        drop(engine);
+        assert_eq!(
+            *SENT.lock().unwrap(),
+            [
+                (4, true),
+                (5, true),
+                (6, true),
+                (4, false),
+                (7, true),
+                (6, false),
+                (7, false),
+                (5, false),
+            ]
         );
     }
 }
