@@ -10,6 +10,8 @@ use serde_json::Value;
 
 use super::player::{KeyEvent, Mode, Player};
 
+pub const PAUSE: u8 = 0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct MacroStep {
     pub usage: u8,
@@ -32,14 +34,19 @@ pub struct MacroBody {
 
 impl MacroBody {
     pub fn parse(value: &Value) -> Option<Self> {
-        let body: Self = serde_json::from_value(value.clone()).ok()?;
+        let mut body: Self = serde_json::from_value(value.clone()).ok()?;
         let all = body.steps.iter().chain(&body.hold).chain(&body.release);
         let mut any = false;
-        for step in all {
+        for step in all.filter(|step| step.usage != PAUSE) {
             if !super::can_press_alone(step.usage) {
                 return None;
             }
             any = true;
+        }
+        if value.get("delays").and_then(Value::as_str) != Some("after") {
+            for part in [&mut body.steps, &mut body.hold, &mut body.release] {
+                *part = after_order(part);
+            }
         }
         any.then_some(body)
     }
@@ -66,6 +73,25 @@ impl MacroBody {
             mode => Player::new(part(&self.steps), mode),
         }
     }
+}
+
+fn after_order(steps: &[MacroStep]) -> Vec<MacroStep> {
+    let lead = steps.first().map_or(0, |step| step.delay);
+    let pause = (lead > 0).then_some(MacroStep {
+        usage: PAUSE,
+        down: false,
+        delay: lead,
+    });
+    let next = steps.iter().skip(1).map(|step| step.delay).chain([0]);
+    pause
+        .into_iter()
+        .chain(
+            steps
+                .iter()
+                .zip(next)
+                .map(|(step, delay)| MacroStep { delay, ..*step }),
+        )
+        .collect()
 }
 
 enum Message {
@@ -173,6 +199,7 @@ mod tests {
     fn a_macro_reads_its_type_and_parts() {
         let body = MacroBody::parse(&json!({
             "mode": "sequence",
+            "delays": "after",
             "steps": [{ "usage": 4, "down": true, "delay": 0 }, { "usage": 4, "down": false, "delay": 20 }],
             "release": [{ "usage": 0xe0, "down": true }, { "usage": 0xe0, "down": false }],
         }))
@@ -188,6 +215,35 @@ mod tests {
         );
         assert_eq!(body.release.len(), 2);
         assert!(body.hold.is_empty());
+    }
+
+    #[test]
+    fn a_macro_saved_with_delays_before_each_step_moves_them_after_the_step_before() {
+        let step = |usage, down, delay| MacroStep { usage, down, delay };
+        let body = MacroBody::parse(&json!({
+            "mode": "hold",
+            "steps": [
+                { "usage": 4, "down": true, "delay": 15 },
+                { "usage": 4, "down": false, "delay": 30 },
+                { "usage": 5, "down": true, "delay": 100 },
+                { "usage": 5, "down": false, "delay": 40 },
+            ],
+        }))
+        .unwrap();
+        assert_eq!(
+            body.steps,
+            [
+                step(PAUSE, false, 15),
+                step(4, true, 30),
+                step(4, false, 100),
+                step(5, true, 40),
+                step(5, false, 0),
+            ]
+        );
+        assert!(
+            MacroBody::parse(&json!({ "delays": "after", "steps": [{ "usage": PAUSE, "down": false, "delay": 9 }] }))
+                .is_none()
+        );
     }
 
     #[test]
