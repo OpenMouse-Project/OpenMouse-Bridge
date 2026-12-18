@@ -274,9 +274,17 @@ pub fn virtual_key(usage: u8) -> Option<u16> {
         0x50 => 0x25,                                  // Left
         0x51 => 0x28,                                  // Down
         0x52 => 0x26,                                  // Up
+        0x64 => 0xe2,                                  // < (VK_OEM_102)
         0x68..=0x73 => 0x7c + u16::from(usage - 0x68), // F13-F24
         _ => return None,
     })
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn scan_code(usage: u8) -> Option<u16> {
+    matches!(usage, 0x04..=0x27 | 0x2d..=0x38 | 0x64)
+        .then(|| keymap::linux_key(usage))
+        .flatten()
 }
 
 /// The Windows virtual-key code for a HID consumer usage (media key).
@@ -660,13 +668,14 @@ mod inject {
 
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_XDOWN,
-        MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput,
+        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
+        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 
     use super::{
-        Action, BACK, HeldKeys, KeyAction, Step, media_virtual_key, modifier_keys, virtual_key,
+        Action, BACK, HeldKeys, KeyAction, Step, media_virtual_key, modifier_keys, scan_code,
+        virtual_key,
     };
 
     static HELD: Mutex<HeldKeys> = Mutex::new(HeldKeys::new());
@@ -715,9 +724,16 @@ mod inject {
         }]);
     }
 
+    fn layout_key(usage: u8) -> Option<u16> {
+        scan_code(usage)
+            .map(|scan| unsafe { MapVirtualKeyW(u32::from(scan), MAPVK_VSC_TO_VK_EX) } as u16)
+            .filter(|vk| *vk != 0)
+            .or_else(|| virtual_key(usage))
+    }
+
     /// Modifiers go down before the key and come up after it.
     fn keys(action: KeyAction, down: bool) {
-        let key = virtual_key(action.usage);
+        let key = layout_key(action.usage);
         if key.is_none() && action.usage != 0 {
             tracing::warn!(usage = action.usage, "That key cannot be pressed by Bridge");
             return;
@@ -1025,6 +1041,17 @@ mod tests {
                 }))
             ]
         );
+    }
+
+    #[test]
+    fn typing_keys_go_by_their_position_so_the_layout_does_not_move_them() {
+        assert_eq!(scan_code(0x1c), Some(0x15), "Y, Z on a German board");
+        assert_eq!(scan_code(0x1d), Some(0x2c), "Z, Y on a German board");
+        assert_eq!(scan_code(0x2d), Some(0x0c), "-, ß on a German board");
+        assert_eq!(scan_code(0x38), Some(0x35), "/, - on a German board");
+        assert_eq!(scan_code(0x64), Some(0x56), "< beside the left Shift");
+        assert_eq!(scan_code(0x28), None, "Enter");
+        assert_eq!(scan_code(0x3a), None, "F1");
     }
 
     #[test]
