@@ -48,6 +48,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(15);
 pub struct KeyAction {
     pub usage: u8,
     pub modifiers: u8,
+    pub position: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,7 +114,12 @@ impl Assignments {
                     u8::try_from(action.get("modifiers").and_then(Value::as_u64).unwrap_or(0))
                         .ok()
                         .filter(|modifiers| *modifiers <= 0x0f)?;
-                Action::Key(KeyAction { usage, modifiers })
+                let position = action.get("position") == Some(&Value::Bool(true));
+                Action::Key(KeyAction {
+                    usage,
+                    modifiers,
+                    position,
+                })
             };
             actions.insert(bit, action);
         }
@@ -216,10 +222,12 @@ fn send_key(event: player::KeyEvent) {
         Some(bit) => KeyAction {
             usage: 0,
             modifiers: bit,
+            position: true,
         },
         None => KeyAction {
             usage: event.usage,
             modifiers: 0,
+            position: true,
         },
     });
     execute(if event.down {
@@ -285,6 +293,15 @@ fn scan_code(usage: u8) -> Option<u16> {
     matches!(usage, 0x04..=0x27 | 0x2d..=0x38 | 0x64)
         .then(|| keymap::linux_key(usage))
         .flatten()
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_key(vk: u16, scan: u32) -> (u16, u16, bool) {
+    if scan == 0 || scan >> 8 == 0xe1 {
+        return (vk, 0, false);
+    }
+    let navigation = matches!(vk, 0x21..=0x28 | 0x2d | 0x2e);
+    (0, (scan & 0xff) as u16, navigation || scan >> 8 == 0xe0)
 }
 
 /// The Windows virtual-key code for a HID consumer usage (media key).
@@ -668,14 +685,14 @@ mod inject {
 
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
-        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput,
+        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_XDOWN,
+        MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 
     use super::{
         Action, BACK, HeldKeys, KeyAction, Step, media_virtual_key, modifier_keys, scan_code,
-        virtual_key,
+        virtual_key, windows_key,
     };
 
     static HELD: Mutex<HeldKeys> = Mutex::new(HeldKeys::new());
@@ -724,55 +741,56 @@ mod inject {
         }]);
     }
 
-    fn layout_key(usage: u8) -> Option<u16> {
-        scan_code(usage)
-            .map(|scan| unsafe { MapVirtualKeyW(u32::from(scan), MAPVK_VSC_TO_VK_EX) } as u16)
-            .filter(|vk| *vk != 0)
-            .or_else(|| virtual_key(usage))
-    }
-
     /// Modifiers go down before the key and come up after it.
     fn keys(action: KeyAction, down: bool) {
-        let key = layout_key(action.usage);
+        let key = virtual_key(action.usage);
         if key.is_none() && action.usage != 0 {
             tracing::warn!(usage = action.usage, "That key cannot be pressed by Bridge");
             return;
         }
-        let mut order = modifier_keys(action.modifiers);
-        order.extend(key);
+        let position = scan_code(action.usage).filter(|_| action.position);
+        let mut order: Vec<_> = modifier_keys(action.modifiers)
+            .into_iter()
+            .map(|vk| (vk, None))
+            .collect();
+        order.extend(key.map(|vk| (vk, position)));
         if !down {
             order.reverse();
         }
         let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-        for vk in order {
+        for (vk, position) in order {
+            let id = position.map_or(vk, |scan| 0x100 | scan);
             // A modifier two held buttons share stays down until both are let go.
             if if down {
-                held.press(vk)
+                held.press(id)
             } else {
-                held.release(vk)
+                held.release(id)
             } {
-                send(&[key_input(vk, down)]);
+                send(&[key_input(vk, position, down)]);
             }
         }
     }
 
-    fn key_input(vk: u16, down: bool) -> INPUT {
-        // The scan code lets games that read it see the key; the high byte
-        // 0xE0 marks an extended key (arrows, Insert, Home, ...).
-        let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+    fn key_input(vk: u16, position: Option<u16>, down: bool) -> INPUT {
+        // The scan code lets games that read it see the key.
+        let scan = position.map_or_else(
+            || unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+            u32::from,
+        );
+        let (vk, scan, extended) = windows_key(vk, scan);
         let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
-        if scan != 0 {
+        if vk == 0 {
             flags |= KEYEVENTF_SCANCODE;
         }
-        if scan >> 8 == 0xe0 {
+        if extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: if scan != 0 { 0 } else { vk },
-                    wScan: (scan & 0xff) as u16,
+                    wVk: vk,
+                    wScan: scan,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
@@ -853,7 +871,16 @@ mod tests {
             device: "Mouse".into(),
             actions: keys
                 .iter()
-                .map(|&(bit, usage, modifiers)| (bit, Action::Key(KeyAction { usage, modifiers })))
+                .map(|&(bit, usage, modifiers)| {
+                    (
+                        bit,
+                        Action::Key(KeyAction {
+                            usage,
+                            modifiers,
+                            position: false,
+                        }),
+                    )
+                })
                 .collect(),
             require_host: false,
         }
@@ -880,6 +907,7 @@ mod tests {
             Action::Key(KeyAction {
                 usage,
                 modifiers: 0,
+                position: false,
             })
         };
         let mut held = HeldButtons::new();
@@ -924,14 +952,16 @@ mod tests {
             parsed.actions[&FRONT],
             Action::Key(KeyAction {
                 usage: 104,
-                modifiers: 0
+                modifiers: 0,
+                position: false,
             })
         );
         assert_eq!(
             parsed.actions[&BACK],
             Action::Key(KeyAction {
                 usage: 4,
-                modifiers: 3
+                modifiers: 3,
+                position: false,
             })
         );
     }
@@ -1004,6 +1034,7 @@ mod tests {
         let action = Action::Key(KeyAction {
             usage: 0x68,
             modifiers: 0,
+            position: false,
         });
         assert_eq!(steps(&assigned, 0, FRONT), [Step::Down(action.clone())]);
         assert_eq!(
@@ -1037,10 +1068,42 @@ mod tests {
                 Step::SideDown(BACK),
                 Step::Down(Action::Key(KeyAction {
                     usage: 0x68,
-                    modifiers: 0
+                    modifiers: 0,
+                    position: false,
                 }))
             ]
         );
+    }
+
+    #[test]
+    fn a_shortcut_goes_by_letter_unless_it_was_recorded_by_position() {
+        let saved = profile(
+            "Logitech:Mouse",
+            json!({"hostButtons": {
+                "8": {"key": 29, "modifiers": 1},
+                "16": {"key": 28, "modifiers": 1, "position": true}
+            }}),
+        );
+        let parsed = Assignments::from_profile(&saved, false).unwrap();
+        let key = |usage, position| {
+            Action::Key(KeyAction {
+                usage,
+                modifiers: 1,
+                position,
+            })
+        };
+        assert_eq!(parsed.actions[&8], key(29, false));
+        assert_eq!(parsed.actions[&16], key(28, true));
+    }
+
+    #[test]
+    fn navigation_keys_are_not_sent_as_the_number_pad() {
+        assert_eq!(windows_key(0x25, 0x4b), (0, 0x4b, true), "Left");
+        assert_eq!(windows_key(0x2e, 0x53), (0, 0x53, true), "Delete");
+        assert_eq!(windows_key(0xa3, 0xe01d), (0, 0x1d, true), "right Ctrl");
+        assert_eq!(windows_key(0x13, 0xe11d), (0x13, 0, false), "Pause");
+        assert_eq!(windows_key(0x41, 0x1e), (0, 0x1e, false), "A");
+        assert_eq!(windows_key(0xff, 0), (0xff, 0, false), "no scan code");
     }
 
     #[test]

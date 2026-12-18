@@ -154,7 +154,9 @@ fn side(bit: u8) -> u16 {
 /// Modifiers go down before the key and come up after it.
 fn press(devices: &mut Devices, action: Action, down: bool) {
     let mut order = match action {
-        Action::Key(KeyAction { usage, modifiers }) => {
+        Action::Key(KeyAction {
+            usage, modifiers, ..
+        }) => {
             let key = keymap::linux_key(usage);
             if key.is_none() && usage != 0 {
                 tracing::warn!(usage, "That key cannot be pressed by Bridge");
