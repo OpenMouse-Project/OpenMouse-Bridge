@@ -41,6 +41,7 @@ pub fn linux_key(usage: u8) -> Option<u16> {
         0x36 => 51,                                 // ,
         0x37 => 52,                                 // .
         0x38 => 53,                                 // /
+        0x64 => 86,                                 // < (KEY_102ND)
         0x3a..=0x43 => 59 + u16::from(usage - 0x3a), // F1-F10
         0x44 => 87,                                 // F11
         0x45 => 88,                                 // F12
@@ -103,6 +104,7 @@ pub fn mac_key(usage: u8) -> Option<u16> {
         0x36 => 43,  // ,
         0x37 => 47,  // .
         0x38 => 44,  // /
+        0x64 => 10,  // < (kVK_ISO_Section)
         0x3a => 122, // F1
         0x3b => 120,
         0x3c => 99,

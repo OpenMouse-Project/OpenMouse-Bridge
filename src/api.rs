@@ -18,7 +18,9 @@ use tower_http::{cors::CorsLayer, set_header::SetResponseHeaderLayer, trace::Tra
 
 use crate::{
     config::{ApplicationProfile, GameConfig, LocalApplication},
-    drivers, platform,
+    drivers,
+    macro_library::{Entry, MacroPayload, SharedList},
+    platform,
     service::{BatteryReading, BridgeService},
 };
 
@@ -93,6 +95,8 @@ pub fn router(service: BridgeService, origins: &[String]) -> Router {
             "/v1/default-profile",
             get(default_profile).put(set_default_profile),
         )
+        .route("/v1/macros", get(macros))
+        .route("/v1/macros/{uid}", put(put_macro).delete(remove_macro))
         .route("/v1/native/settings", put(apply_native_settings))
         .route("/v1/battery", put(record_battery))
         .route("/v1/battery/{device_id}", delete(forget_battery))
@@ -377,6 +381,32 @@ async fn set_default_profile(
     Ok(Json(ApiResult { ok: true }))
 }
 
+async fn macros(
+    State(service): State<BridgeService>,
+) -> Result<Json<SharedList>, (StatusCode, String)> {
+    service.macros().map(Json).map_err(internal_error)
+}
+
+async fn put_macro(
+    State(service): State<BridgeService>,
+    Path(uid): Path<String>,
+    payload: Result<Json<MacroPayload>, JsonRejection>,
+) -> Result<Json<Entry>, (StatusCode, String)> {
+    let Json(payload) = payload.map_err(invalid_json)?;
+    service
+        .put_macro(&uid, &payload)
+        .map(Json)
+        .map_err(profile_error)
+}
+
+async fn remove_macro(
+    State(service): State<BridgeService>,
+    Path(uid): Path<String>,
+) -> Result<Json<ApiResult>, (StatusCode, String)> {
+    service.remove_macro(&uid).map_err(profile_error)?;
+    Ok(Json(ApiResult { ok: true }))
+}
+
 async fn record_battery(
     State(service): State<BridgeService>,
     Json(reading): Json<BatteryReading>,
@@ -568,6 +598,85 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_shared_macro_is_saved_listed_and_deleted() {
+        let (app, dir) = app();
+        let send = |method, uri: &'static str, body: &'static str| {
+            let app = &app;
+            async move {
+                let (status, body, _) =
+                    call(app, method, uri, "application/json", body.into()).await;
+                let json = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+                (status, json)
+            }
+        };
+        let body = r#"{"name":"A","mode":"toggle","steps":[{"key":"A","down":true,"delay":5}],"hold":[],"release":[]}"#;
+        let (status, fresh) = send(Method::GET, "/v1/macros", "").await;
+        assert_eq!(
+            (status, &fresh["macros"]),
+            (StatusCode::OK, &serde_json::json!([]))
+        );
+        let (status, stored) = send(Method::PUT, "/v1/macros/web-1", body).await;
+        assert_eq!((status, &stored["uid"]), (StatusCode::OK, &"web-1".into()));
+        assert_eq!(
+            send(Method::GET, "/v1/macros", "").await,
+            (
+                StatusCode::OK,
+                serde_json::json!({"list": fresh["list"], "macros": [stored]})
+            )
+        );
+        for (uri, body) in [
+            ("/v1/macros/a_b", body),
+            ("/v1/macros/a%2Fb", body),
+            ("/v1/macros/a", r#"{"name":"A","mode":"twice","steps":[]}"#),
+        ] {
+            let (status, _) = send(Method::PUT, uri, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        }
+        for _ in 0..2 {
+            let (status, _) = send(Method::DELETE, "/v1/macros/web-1", "").await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        std::fs::write(dir.join(crate::macro_library::FILE), "{nope").expect("broken file");
+        for (method, uri) in [
+            (Method::GET, "/v1/macros"),
+            (Method::PUT, "/v1/macros/a"),
+            (Method::DELETE, "/v1/macros/a"),
+        ] {
+            let (status, _) = send(method, uri, body).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn macros_are_refused_to_the_same_callers_as_profiles() {
+        let (app, dir) = app();
+        for (method, uri) in [
+            (Method::GET, "/v1/profiles"),
+            (Method::GET, "/v1/macros"),
+            (Method::PUT, "/v1/macros/a"),
+            (Method::DELETE, "/v1/macros/a"),
+        ] {
+            for (host, origin) in [
+                ("127.0.0.1:43821", Some("https://example.com")),
+                ("example.com", None),
+            ] {
+                let mut request = Request::builder()
+                    .method(method.clone())
+                    .uri(uri)
+                    .header(header::HOST, host);
+                if let Some(origin) = origin {
+                    request = request.header(header::ORIGIN, origin);
+                }
+                let request = request.body(Body::empty()).expect("request");
+                let response = app.clone().oneshot(request).await.expect("response");
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+            }
+        }
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 

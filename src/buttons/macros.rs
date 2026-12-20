@@ -10,6 +10,8 @@ use serde_json::Value;
 
 use super::player::{KeyEvent, Mode, Player};
 
+pub const PAUSE: u8 = 0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct MacroStep {
     pub usage: u8,
@@ -32,14 +34,19 @@ pub struct MacroBody {
 
 impl MacroBody {
     pub fn parse(value: &Value) -> Option<Self> {
-        let body: Self = serde_json::from_value(value.clone()).ok()?;
+        let mut body: Self = serde_json::from_value(value.clone()).ok()?;
         let all = body.steps.iter().chain(&body.hold).chain(&body.release);
         let mut any = false;
-        for step in all {
+        for step in all.filter(|step| step.usage != PAUSE) {
             if !super::can_press_alone(step.usage) {
                 return None;
             }
             any = true;
+        }
+        if value.get("delays").and_then(Value::as_str) != Some("after") {
+            for part in [&mut body.steps, &mut body.hold, &mut body.release] {
+                *part = after_order(part);
+            }
         }
         any.then_some(body)
     }
@@ -68,10 +75,29 @@ impl MacroBody {
     }
 }
 
+fn after_order(steps: &[MacroStep]) -> Vec<MacroStep> {
+    let lead = steps.first().map_or(0, |step| step.delay);
+    let pause = (lead > 0).then_some(MacroStep {
+        usage: PAUSE,
+        down: false,
+        delay: lead,
+    });
+    let next = steps.iter().skip(1).map(|step| step.delay).chain([0]);
+    pause
+        .into_iter()
+        .chain(
+            steps
+                .iter()
+                .zip(next)
+                .map(|(step, delay)| MacroStep { delay, ..*step }),
+        )
+        .collect()
+}
+
 enum Message {
     Press(u16, Arc<MacroBody>),
     Release(u16),
-    StopAll,
+    Stop(u16),
     Quit,
 }
 
@@ -98,8 +124,17 @@ impl Engine {
         let _ = self.tx.send(Message::Release(slot));
     }
 
-    pub fn stop_all(&self) {
-        let _ = self.tx.send(Message::StopAll);
+    pub fn stop_changed<T: PartialEq>(
+        &self,
+        first_slot: u16,
+        before: &BTreeMap<u8, T>,
+        now: &BTreeMap<u8, T>,
+    ) {
+        for (key, action) in before {
+            if now.get(key) != Some(action) {
+                let _ = self.tx.send(Message::Stop(first_slot + u16::from(*key)));
+            }
+        }
     }
 }
 
@@ -144,14 +179,16 @@ fn run(rx: &mpsc::Receiver<Message>, send: fn(KeyEvent)) {
                     player.release(now);
                 }
             }
-            Some(Message::StopAll | Message::Quit) => {
+            Some(Message::Stop(slot)) => {
+                if let Some((_, mut player)) = players.remove(&slot) {
+                    player.stop().into_iter().for_each(send);
+                }
+            }
+            Some(Message::Quit) => {
                 for (_, player) in players.values_mut() {
                     player.stop().into_iter().for_each(send);
                 }
-                players.clear();
-                if matches!(message, Some(Message::Quit)) {
-                    return;
-                }
+                return;
             }
             None => {}
         }
@@ -173,6 +210,7 @@ mod tests {
     fn a_macro_reads_its_type_and_parts() {
         let body = MacroBody::parse(&json!({
             "mode": "sequence",
+            "delays": "after",
             "steps": [{ "usage": 4, "down": true, "delay": 0 }, { "usage": 4, "down": false, "delay": 20 }],
             "release": [{ "usage": 0xe0, "down": true }, { "usage": 0xe0, "down": false }],
         }))
@@ -188,6 +226,35 @@ mod tests {
         );
         assert_eq!(body.release.len(), 2);
         assert!(body.hold.is_empty());
+    }
+
+    #[test]
+    fn a_macro_saved_with_delays_before_each_step_moves_them_after_the_step_before() {
+        let step = |usage, down, delay| MacroStep { usage, down, delay };
+        let body = MacroBody::parse(&json!({
+            "mode": "hold",
+            "steps": [
+                { "usage": 4, "down": true, "delay": 15 },
+                { "usage": 4, "down": false, "delay": 30 },
+                { "usage": 5, "down": true, "delay": 100 },
+                { "usage": 5, "down": false, "delay": 40 },
+            ],
+        }))
+        .unwrap();
+        assert_eq!(
+            body.steps,
+            [
+                step(PAUSE, false, 15),
+                step(4, true, 30),
+                step(4, false, 100),
+                step(5, true, 40),
+                step(5, false, 0),
+            ]
+        );
+        assert!(
+            MacroBody::parse(&json!({ "delays": "after", "steps": [{ "usage": PAUSE, "down": false, "delay": 9 }] }))
+                .is_none()
+        );
     }
 
     #[test]
@@ -225,6 +292,40 @@ mod tests {
         assert_eq!(
             sent.iter().filter(|e| e.down).count(),
             sent.iter().filter(|e| !e.down).count()
+        );
+    }
+
+    #[test]
+    fn a_running_macro_stops_when_its_own_button_changes_and_the_others_run_on() {
+        static SENT: Mutex<Vec<(u8, bool)>> = Mutex::new(Vec::new());
+        let toggle = |usage: u8| {
+            let steps = json!([{ "usage": usage, "down": true, "delay": 60_000 }, { "usage": usage, "down": false }]);
+            let body = json!({ "mode": "toggle", "delays": "after", "steps": steps });
+            Arc::new(MacroBody::parse(&body).unwrap())
+        };
+        let engine = Engine::start(|event| SENT.lock().unwrap().push((event.usage, event.down)));
+        let before = BTreeMap::from([(8, toggle(4)), (16, toggle(5))]);
+        for (button, body) in &before {
+            engine.press(u16::from(*button), Arc::clone(body));
+        }
+        let saved_again = BTreeMap::from([(8, toggle(4)), (16, toggle(5))]);
+        engine.stop_changed(0, &before, &saved_again);
+        engine.press(1, toggle(6));
+        engine.stop_changed(0, &before, &BTreeMap::from([(16, toggle(5))]));
+        engine.press(2, toggle(7));
+        drop(engine);
+        assert_eq!(
+            *SENT.lock().unwrap(),
+            [
+                (4, true),
+                (5, true),
+                (6, true),
+                (4, false),
+                (7, true),
+                (6, false),
+                (7, false),
+                (5, false),
+            ]
         );
     }
 }
