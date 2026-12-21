@@ -119,6 +119,7 @@ services.udev.packages = [
     (builtins.readFile ./69-openmouse-bridge.rules))
 ];
 environment.etc."udev/openmouse-bridge-is-mouse".source = ./openmouse-bridge-is-mouse;
+boot.kernelModules = [ "uinput" ];
 ```
 
 Run `sudo nixos-rebuild switch`, then run:

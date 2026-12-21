@@ -65,6 +65,14 @@
                 pkgs.alsa-lib pkgs.vulkan-loader pkgs.libusb1 pkgs.stdenv.cc.cc.lib
               ]} $out/bin/openmouse-bridge
               addDriverRunpath $out/bin/openmouse-bridge
+              find $out/bin/native-hid/node_modules/node-hid -name '*.node' -type f | while read -r binding; do
+                # node-hid ships bindings for other systems too; patch only ELF files.
+                if [ "$(od -An -tx1 -N4 "$binding" | tr -d ' \n')" = "7f454c46" ]; then
+                  patchelf --set-rpath ${pkgs.lib.makeLibraryPath [
+                    pkgs.systemd pkgs.libusb1 pkgs.stdenv.cc.cc.lib
+                  ]} "$binding"
+                fi
+              done
             '';
             meta = with pkgs.lib; {
               description = "Local native HID and desktop companion for OpenMouse";
