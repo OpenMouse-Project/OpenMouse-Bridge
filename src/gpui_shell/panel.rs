@@ -1302,6 +1302,17 @@ impl PanelView {
         fill: Hsla,
         cx: &mut Context<Self>,
     ) -> Div {
+        if platform::is_nixos_distro(
+            self.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.linux_distribution.as_deref()),
+        ) {
+            return card(line, fill)
+                .child(div().text_sm().child("Mouse access is blocked"))
+                .child(div().text_xs().text_color(muted).child(
+                    "NixOS manages udev rules declaratively. Add the udev rule, helper, and uinput module to your NixOS configuration (see README), rebuild, and reconnect your mouse.",
+                ));
+        }
         let running = matches!(self.udev_fix, UdevFix::Running(_));
         let mut card = card(line, fill)
             .child(

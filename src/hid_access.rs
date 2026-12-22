@@ -396,6 +396,11 @@ mod imp {
     /// Installs the rule as root through `pkexec`, which shows the desktop's
     /// password prompt. Blocks until the user answers.
     pub fn install_rule() -> Result<()> {
+        if crate::platform::is_nixos() {
+            bail!(
+                "udev rules on NixOS are managed declaratively; add them to your NixOS configuration (see README)"
+            );
+        }
         let output = Command::new("pkexec")
             .args(["/bin/sh", "-c", INSTALL_SCRIPT, "openmouse-bridge-udev"])
             .arg(HELPER)

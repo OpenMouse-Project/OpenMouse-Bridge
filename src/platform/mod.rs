@@ -29,6 +29,15 @@ pub use linux::{autostart_enabled, linux_distribution, platform_name, set_autost
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub use portable::{autostart_enabled, linux_distribution, platform_name, set_autostart};
 
+/// Whether a Linux distribution string (from `/etc/os-release`) identifies NixOS.
+pub fn is_nixos_distro(distro: Option<&str>) -> bool {
+    distro.is_some_and(|value| value.split_whitespace().any(|id| id == "nixos"))
+}
+
+pub fn is_nixos() -> bool {
+    is_nixos_distro(linux_distribution().as_deref())
+}
+
 /// The pixel size a tray icon should be drawn at, in physical pixels.
 /// Windows reports the notification area's small-icon size for the current
 /// system DPI (16 at 100%, 20/24/32 as scaling rises); other desktops get a
