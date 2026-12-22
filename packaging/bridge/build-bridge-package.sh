@@ -24,7 +24,7 @@ trap 'rm -rf "$stage"' EXIT
 
 cp "$binary" "$stage/openmouse-bridge"
 chmod +x "$stage/openmouse-bridge"
-cp assets/fonts/DM-Sans-OFL.txt README.md "$stage/"
+cp assets/fonts/DM-Sans-OFL.txt README.md LICENSE "$stage/"
 for extra in "$@"; do
   cp "$extra" "$stage/"
 done

@@ -27,6 +27,7 @@ chmod +x "$app/Contents/MacOS/openmouse-bridge"
 ditto "$native_hid" "$app/Contents/Resources/native-hid"
 # Bridge's updater refuses packages that omit the bundled font's license.
 cp "$repo/assets/fonts/DM-Sans-OFL.txt" "$app/Contents/Resources/DM-Sans-OFL.txt"
+cp "$repo/LICENSE" "$app/Contents/Resources/LICENSE"
 # npm's .bin entries are symlinks, which the update zip cannot carry.
 find "$app/Contents/Resources/native-hid" -name .bin -type d -prune -exec rm -rf {} +
 if [ -n "$(find "$app" -type l)" ]; then
