@@ -195,7 +195,7 @@ jobs:
           # Bridge finds native-hid next to its executable, so they sit together.
           install -Dm755 target/release/openmouse-bridge "$appdir/usr/bin/openmouse-bridge"
           cp -R native-hid "$appdir/usr/bin/native-hid"
-          cp assets/fonts/DM-Sans-OFL.txt README.md "$appdir/usr/bin/"
+          cp assets/fonts/DM-Sans-OFL.txt README.md LICENSE "$appdir/usr/bin/"
           cp assets/openmouse-app-icon.png "$appdir/io.openmouse.bridge.png"
           cp assets/openmouse-app-icon.png "$appdir/.DirIcon"
           install -Dm644 packaging/linux/io.openmouse.bridge.appdata.xml \
@@ -247,6 +247,7 @@ jobs:
           test -x squashfs-root/usr/bin/native-hid/node/bin/node
           test -f squashfs-root/usr/bin/native-hid/src/apply.mjs
           test -f squashfs-root/usr/bin/DM-Sans-OFL.txt
+          test -f squashfs-root/usr/bin/LICENSE
           test -f squashfs-root/usr/share/metainfo/io.openmouse.bridge.appdata.xml
           test -f squashfs-root/usr/share/applications/io.openmouse.bridge.desktop
           # Every shared library the binary needs must resolve on this machine.
@@ -316,11 +317,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/openmouse-bridge.exe, README.md $stage
           Copy-Item assets/fonts/DM-Sans-OFL.txt $stage
+          Copy-Item LICENSE $stage
           Copy-Item native-hid $stage -Recurse
           Compress-Archive -Path "$stage/*" -DestinationPath OpenMouse-Bridge-windows-x64.zip
           $verify = Join-Path $env:RUNNER_TEMP 'bridge-windows-verify'
           Expand-Archive OpenMouse-Bridge-windows-x64.zip -DestinationPath $verify
-          foreach ($path in @('openmouse-bridge.exe', 'native-hid/node/node.exe', 'native-hid/src/apply.mjs', 'DM-Sans-OFL.txt')) {
+          foreach ($path in @('openmouse-bridge.exe', 'native-hid/node/node.exe', 'native-hid/src/apply.mjs', 'DM-Sans-OFL.txt', 'LICENSE')) {
             if (-not (Test-Path (Join-Path $verify $path))) { throw "Missing from ZIP: $path" }
           }
           (Get-FileHash OpenMouse-Bridge-windows-x64.zip -Algorithm SHA256).Hash.ToLower() + '  OpenMouse-Bridge-windows-x64.zip' | Set-Content OpenMouse-Bridge-windows-x64.zip.sha256

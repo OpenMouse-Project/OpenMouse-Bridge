@@ -8,7 +8,7 @@ $Stage = (Resolve-Path -LiteralPath $Stage).Path
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
 
-foreach ($relative in @('openmouse-bridge.exe', 'README.md', 'DM-Sans-OFL.txt', 'native-hid/node/node.exe', 'native-hid/src/apply.mjs')) {
+foreach ($relative in @('openmouse-bridge.exe', 'README.md', 'DM-Sans-OFL.txt', 'LICENSE', 'native-hid/node/node.exe', 'native-hid/src/apply.mjs')) {
     if (-not (Test-Path -LiteralPath (Join-Path $Stage $relative) -PathType Leaf)) {
         throw "Installer payload is missing $relative"
     }
@@ -36,7 +36,7 @@ $installed = Join-Path $verify 'OpenMouse Bridge'
 $installLog = Join-Path $verify 'install.log'
 $process = Start-Process -FilePath $installer -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installed`"", "/LOG=`"$installLog`"") -PassThru -Wait
 if ($process.ExitCode -ne 0) { throw "Installer smoke test failed with exit code $($process.ExitCode)" }
-foreach ($relative in @('openmouse-bridge.exe', 'native-hid/node/node.exe', 'native-hid/src/apply.mjs', 'DM-Sans-OFL.txt', 'unins000.exe')) {
+foreach ($relative in @('openmouse-bridge.exe', 'native-hid/node/node.exe', 'native-hid/src/apply.mjs', 'DM-Sans-OFL.txt', 'LICENSE', 'unins000.exe')) {
     if (-not (Test-Path -LiteralPath (Join-Path $installed $relative) -PathType Leaf)) {
         throw "Installer smoke test is missing $relative"
     }
