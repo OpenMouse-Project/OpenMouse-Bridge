@@ -36,6 +36,9 @@ fn autostart_entry_active(path: &Path) -> bool {
     let Ok(contents) = fs::read_to_string(path) else {
         return false;
     };
+    if desktop_entry_disabled(&contents) {
+        return false;
+    }
     let Some(exec) = desktop_entry_exec(&contents) else {
         return false;
     };
@@ -44,6 +47,30 @@ fn autostart_entry_active(path: &Path) -> bool {
     } else {
         !exec.is_empty()
     }
+}
+
+/// Whether the `[Desktop Entry]` section hides the entry or turns it off.
+fn desktop_entry_disabled(contents: &str) -> bool {
+    let mut desktop = false;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            desktop = trimmed == "[Desktop Entry]";
+            continue;
+        }
+        if !desktop {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let value = value.trim();
+            if (key == "Hidden" && value.eq_ignore_ascii_case("true"))
+                || (key == "X-GNOME-Autostart-enabled" && value.eq_ignore_ascii_case("false"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn desktop_entry_exec(contents: &str) -> Option<String> {
@@ -83,7 +110,10 @@ fn desktop_entry_exec(contents: &str) -> Option<String> {
                 }
                 return Some(out);
             }
-            return unescaped.split_whitespace().next().map(str::to_owned);
+            return unescaped
+                .split_whitespace()
+                .next()
+                .map(|token| token.replace("%%", "%"));
         }
     }
     None
@@ -250,6 +280,14 @@ mod tests {
     }
 
     #[test]
+    fn desktop_entry_exec_decodes_percent_escapes_in_unquoted_paths() {
+        assert_eq!(
+            desktop_entry_exec("[Desktop Entry]\nExec=/opt/50%%/openmouse-bridge --minimized\n"),
+            Some("/opt/50%/openmouse-bridge".to_owned())
+        );
+    }
+
+    #[test]
     fn repair_preserves_disabled_flags_and_custom_keys() {
         let entry = "[Desktop Entry]\nExec=/old\nHidden=true\nX-GNOME-Autostart-enabled=false\nOnlyShowIn=KDE;\n";
         assert_eq!(
@@ -290,6 +328,14 @@ mod tests {
         fs::write(&bin, b"").unwrap();
         fs::write(&entry, desktop_entry(bin.to_str().unwrap()).unwrap()).unwrap();
         assert!(autostart_entry_active(&entry));
+        for flags in ["Hidden=true", "X-GNOME-Autostart-enabled=false"] {
+            fs::write(
+                &entry,
+                format!("[Desktop Entry]\nExec=\"{}\"\n{flags}\n", bin.display()),
+            )
+            .unwrap();
+            assert!(!autostart_entry_active(&entry), "{flags}");
+        }
         fs::remove_file(&bin).unwrap();
         assert!(!autostart_entry_active(&entry));
         let _ = fs::remove_dir_all(&root);
