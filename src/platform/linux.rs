@@ -62,6 +62,7 @@ fn desktop_entry_disabled(contents: &str) -> bool {
             continue;
         }
         if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
             let value = value.trim();
             if (key == "Hidden" && value.eq_ignore_ascii_case("true"))
                 || (key == "X-GNOME-Autostart-enabled" && value.eq_ignore_ascii_case("false"))
@@ -81,7 +82,10 @@ fn desktop_entry_exec(contents: &str) -> Option<String> {
             desktop = trimmed == "[Desktop Entry]";
             continue;
         }
-        if desktop && let Some(rest) = trimmed.strip_prefix("Exec=") {
+        if desktop
+            && let Some((key, rest)) = trimmed.split_once('=')
+            && key.trim() == "Exec"
+        {
             // Desktop Entry spec: unescape key-value escapes (\\ -> \) before Exec quoting.
             let unescaped = rest.trim().replace(r"\\", r"\");
             if let Some(quoted) = unescaped.strip_prefix('"') {
@@ -336,9 +340,23 @@ mod tests {
             .unwrap();
             assert!(!autostart_entry_active(&entry), "{flags}");
         }
+        fs::write(&entry, desktop_entry(bin.to_str().unwrap()).unwrap()).unwrap();
         fs::remove_file(&bin).unwrap();
         assert!(!autostart_entry_active(&entry));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn desktop_entry_accepts_whitespace_before_equals() {
+        let entry = "[Desktop Entry]\nExec =/opt/openmouse-bridge --minimized\n";
+        assert_eq!(
+            desktop_entry_exec(entry),
+            Some("/opt/openmouse-bridge".to_owned())
+        );
+        assert!(desktop_entry_disabled("[Desktop Entry]\nHidden =true\n"));
+        assert!(desktop_entry_disabled(
+            "[Desktop Entry]\nX-GNOME-Autostart-enabled = false\n"
+        ));
     }
 
     #[cfg(unix)]
