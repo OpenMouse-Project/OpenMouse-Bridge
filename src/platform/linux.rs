@@ -162,7 +162,7 @@ pub fn repair_autostart() -> Result<bool> {
 fn repair_entry(current: &str, launch: &str) -> String {
     let exec = launch
         .lines()
-        .find(|line| line.starts_with("Exec="))
+        .find_map(|line| line.trim().strip_prefix("Exec="))
         .unwrap();
     let mut desktop = false;
     current
@@ -172,8 +172,11 @@ fn repair_entry(current: &str, launch: &str) -> String {
             if trimmed.starts_with('[') {
                 desktop = trimmed == "[Desktop Entry]";
             }
-            if desktop && line.starts_with("Exec=") {
-                format!("{exec}{}", if line.ends_with('\n') { "\n" } else { "" })
+            if desktop
+                && let Some((key, _)) = trimmed.split_once('=')
+                && key.trim() == "Exec"
+            {
+                format!("Exec={exec}{}", if line.ends_with('\n') { "\n" } else { "" })
             } else {
                 line.to_owned()
             }
@@ -357,6 +360,10 @@ mod tests {
         assert!(desktop_entry_disabled(
             "[Desktop Entry]\nX-GNOME-Autostart-enabled = false\n"
         ));
+        assert_eq!(
+            repair_entry(entry, "[Desktop Entry]\nExec=/new\n"),
+            "[Desktop Entry]\nExec=/new\n"
+        );
     }
 
     #[cfg(unix)]
