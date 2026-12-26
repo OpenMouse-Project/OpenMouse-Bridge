@@ -437,6 +437,40 @@ struct ReportLayout {
     feature_bits: HashMap<u8, usize>,
     input_bits: HashMap<u8, usize>,
     output_bits: HashMap<u8, usize>,
+    /// Input reports that only carry pointer movement or key presses.
+    system_inputs: HashSet<u8>,
+}
+
+/// Whether a top-level collection is the system's own mouse, keyboard or
+/// system control. WebHID never gives a page their input reports.
+fn is_system_collection(collection: &CollectionInfo) -> bool {
+    collection.usage_page == 0x01 && matches!(collection.usage, 0x01 | 0x02 | 0x06 | 0x07 | 0x80)
+}
+
+fn input_report_ids(collection: &CollectionInfo, ids: &mut HashSet<u8>) {
+    ids.extend(
+        collection
+            .input_reports
+            .iter()
+            .map(|report| report.report_id),
+    );
+    for child in &collection.children {
+        input_report_ids(child, ids);
+    }
+}
+
+/// The input reports declared by system collections and by no other.
+fn system_input_reports(collections: &[CollectionInfo]) -> HashSet<u8> {
+    let (mut system, mut other) = (HashSet::new(), HashSet::new());
+    for collection in collections {
+        let ids = if is_system_collection(collection) {
+            &mut system
+        } else {
+            &mut other
+        };
+        input_report_ids(collection, ids);
+    }
+    &system - &other
 }
 
 impl ReportLayout {
@@ -1025,6 +1059,7 @@ impl HidSession {
                         device,
                         path.layout.input_buffer_len(),
                         path.layout.input_uses_report_ids(),
+                        path.layout.system_inputs.clone(),
                     ))
                 })
                 .collect::<Result<Vec<_>, String>>()?
@@ -1038,7 +1073,9 @@ impl HidSession {
         // Stored before any reader starts, so a later spawn failure can stop and
         // join the readers already running instead of leaving them to block cleanup.
         open.stop = Some(Arc::clone(&stop));
-        for (index, (device, buffer_len, uses_report_ids)) in reader_specs.into_iter().enumerate() {
+        for (index, (device, buffer_len, uses_report_ids, system_inputs)) in
+            reader_specs.into_iter().enumerate()
+        {
             let thread_stop = Arc::clone(&stop);
             let tx = self.input_tx.clone();
             let device_key = key.to_owned();
@@ -1055,6 +1092,12 @@ impl HidSession {
                                 } else {
                                     (0, buffer[..size].to_vec())
                                 };
+                                // Movement comes up to 1000 times a second or more.
+                                // It filled the queue while a command ran, which
+                                // ends the session.
+                                if system_inputs.contains(&report_id) {
+                                    continue;
+                                }
                                 if tx
                                     .send(InputReport {
                                         kind: "inputreport",
@@ -2037,13 +2080,12 @@ fn parse_report_descriptor(bytes: &[u8]) -> Result<(Vec<CollectionInfo>, ReportL
     if !collections.is_empty() {
         return Err("HID descriptor ended inside a collection".into());
     }
-    Ok((
-        roots
-            .into_iter()
-            .map(|index| build_collection(index, &nodes))
-            .collect(),
-        layout,
-    ))
+    let collections: Vec<CollectionInfo> = roots
+        .into_iter()
+        .map(|index| build_collection(index, &nodes))
+        .collect();
+    layout.system_inputs = system_input_reports(&collections);
+    Ok((collections, layout))
 }
 
 fn item_value(bytes: &[u8]) -> u32 {
@@ -2769,6 +2811,53 @@ mod tests {
                 .contains_key(&session_id)
         );
         note_session_ended(other_session_id);
+    }
+
+    #[test]
+    fn movement_and_key_presses_are_not_forwarded() {
+        // The two interfaces of a Rapoo MT760 receiver that carry input.
+        let layout = |hex: &str| {
+            let bytes: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+                .collect();
+            parse_report_descriptor(&bytes).unwrap().1
+        };
+        let mouse = layout(concat!(
+            "05010902a1010901a1000509190129051500250175019505810275039501810105010930",
+            "093116008026ff7f75109502810609381581257f750895018106050c0a38029501810",
+            "6c0c0"
+        ));
+        assert_eq!(mouse.system_inputs, HashSet::from([0]));
+
+        // Keyboard 1, system control 2, consumer 3, settings 0xba and 0xbb.
+        let keys_and_settings = layout(concat!(
+            "05010906a1018501050719e029e715002501750195088102950175088103950575010508",
+            "19012905910295017503910395067508150025650507190029ff8100c005010980a10185",
+            "0205011981298315002501950375018106950175058101c0050c0901a101850315002680",
+            "0319002a8003751095018100c00600ff090ea10185ba7508951f150026ff000901810009",
+            "019100c00600ff0902a10185bb75089506150026ff000902810009029100c0",
+        ));
+        assert_eq!(keys_and_settings.system_inputs, HashSet::from([1, 2]));
+
+        // An id the vendor collection declares too is still forwarded.
+        let collection = |usage_page, usage, report_id| CollectionInfo {
+            usage_page,
+            usage,
+            input_reports: vec![ReportInfo {
+                report_id,
+                items: Vec::new(),
+            }],
+            ..CollectionInfo::default()
+        };
+        assert_eq!(
+            system_input_reports(&[
+                collection(0x01, 0x02, 1),
+                collection(0x01, 0x06, 2),
+                collection(0xff00, 0x01, 2),
+            ]),
+            HashSet::from([1])
+        );
     }
 
     #[test]
