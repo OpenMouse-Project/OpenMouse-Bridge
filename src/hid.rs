@@ -25,6 +25,7 @@ const READ_TIMEOUT_MS: i32 = 100;
 const SHARED_READ_IDLE: std::time::Duration = std::time::Duration::from_millis(2);
 const MICROSOFT_VENDOR_ID: u16 = 0x045E;
 const RAZER_VENDOR_ID: u16 = 0x1532;
+const RAPOO_VENDOR_ID: u16 = 0x24AE;
 /// FIDO Alliance usage page: security keys (U2F/CTAP). Never offered over the
 /// WebSocket, like the browser's own WebHID blocklist, so a page cannot talk
 /// to a security key through Bridge.
@@ -1212,7 +1213,7 @@ impl HidSession {
                         second_byte = data.get(1).unwrap_or(&0),
                         "DEBUG get_input_report result"
                     );
-                    return Ok(report_payload(&data, size));
+                    return Ok(input_report_payload(open.vendor_id, report_id, &data, size));
                 }
                 Err(error) => last_error = Some(error),
             }
@@ -1298,6 +1299,15 @@ pub(crate) fn report_payload(data: &[u8], size: usize) -> Vec<u8> {
     data.get(1..size.min(data.len()))
         .unwrap_or_default()
         .to_vec()
+}
+
+/// The data of a GET_REPORT(Input) answer. Rapoo mice leave the report id out,
+/// so their first byte is already data: the status of the last command.
+fn input_report_payload(vendor_id: u16, report_id: u8, data: &[u8], size: usize) -> Vec<u8> {
+    if vendor_id == RAPOO_VENDOR_ID && data.first() != Some(&report_id) {
+        return data[..size.min(data.len())].to_vec();
+    }
+    report_payload(data, size)
 }
 
 /// hidapi enumerates devices outside its own initialisation lock, and on macOS
@@ -2659,6 +2669,34 @@ mod tests {
         );
         assert_eq!(report_payload(&[5, 1, 2, 3], 3), vec![1, 2]);
         assert!(report_payload(&full, 0).is_empty());
+    }
+
+    #[test]
+    fn rapoo_input_reports_keep_their_status_byte() {
+        let payload = |vendor_id, answer: &[u8]| {
+            let mut data = [0; 32];
+            data[..answer.len()].copy_from_slice(answer);
+            input_report_payload(vendor_id, 0xBA, &data, answer.len())
+        };
+        // Answers of a Rapoo MT760: busy, write accepted, battery at 59%.
+        for answer in [&[0x02][..], &[0x01], &[0x01, 0x01, 0x3B]] {
+            assert_eq!(payload(RAPOO_VENDOR_ID, answer), answer);
+        }
+        // A report id that is there is still dropped.
+        assert_eq!(
+            payload(RAPOO_VENDOR_ID, &[0xBA, 0x01, 0x01, 0x3B]),
+            [0x01, 0x01, 0x3B]
+        );
+        // Other vendors keep losing the first byte, whatever it is.
+        assert_eq!(
+            payload(MICROSOFT_VENDOR_ID, &[0x01, 0x01, 0x3B]),
+            [0x01, 0x3B]
+        );
+        // hidapi can report more bytes than the buffer holds.
+        assert_eq!(
+            input_report_payload(RAPOO_VENDOR_ID, 0xBA, &[1; 32], 33).len(),
+            32
+        );
     }
 
     #[test]
