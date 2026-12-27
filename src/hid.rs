@@ -35,6 +35,11 @@ const THERMALTAKE_VENDOR_ID: u16 = 0x264A;
 /// no caps and hidapi's rebuilt descriptor declares none of its 2052-byte
 /// feature reports. Reads use this buffer (report id plus 2052 bytes) instead.
 const THERMALTAKE_FEATURE_BUFFER_LEN: usize = 2053;
+const DAREU_VENDOR_ID: u16 = 0x260D;
+/// Wired Dareu EK75 PRO (0x260D:0x0046) MI_03 exposes no Windows feature report
+/// caps, so hidapi's rebuilt descriptor omits its 65-byte feature reports
+/// (report id plus 64 payload bytes).
+const DAREU_FEATURE_BUFFER_LEN: usize = 65;
 const BEKEN_1D57_VENDOR_ID: u16 = 0x1D57;
 const BEKEN_1D57_CONFIG_USAGE_PAGE: u16 = 0x000B;
 
@@ -1242,6 +1247,7 @@ impl HidSession {
                 Err(_) if open.vendor_id == RAZER_VENDOR_ID => RAZER_FEATURE_BUFFER_LEN,
                 Err(_) if open.vendor_id == MICROSOFT_VENDOR_ID => 64,
                 Err(_) if open.vendor_id == THERMALTAKE_VENDOR_ID => THERMALTAKE_FEATURE_BUFFER_LEN,
+                Err(_) if open.vendor_id == DAREU_VENDOR_ID => DAREU_FEATURE_BUFFER_LEN,
                 Err(_) if open.vendor_id == BEKEN_1D57_VENDOR_ID => {
                     if !path.usage_pages.contains(&BEKEN_1D57_CONFIG_USAGE_PAGE) {
                         continue;
