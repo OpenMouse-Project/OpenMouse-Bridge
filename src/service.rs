@@ -157,7 +157,10 @@ fn prune_batteries(battery: &mut HashMap<String, BatteryState>, known: &[(String
     battery.retain(|device_id, entry| {
         let age = entry.updated_at.elapsed();
         age < BATTERY_EVICT_AFTER
-            && (age < BATTERY_STALE_AFTER || known.iter().any(|(id, _)| id == device_id))
+            && (age < BATTERY_STALE_AFTER
+                || known.iter().any(|(id, name)| {
+                    id == device_id || is_former_shark_name(name, &entry.device_name)
+                }))
     });
 }
 
@@ -1453,7 +1456,18 @@ impl BridgeService {
             .await
             .detected
             .as_deref()
-            .and_then(|detected| panel_transport(&open, detected));
+            .and_then(|detected| {
+                panel_transport(&open, detected).or_else(|| {
+                    let sharks: Vec<(u16, u16)> = open
+                        .iter()
+                        .copied()
+                        .filter(|(vendor_id, _)| *vendor_id == SHARK_VENDOR_ID)
+                        .collect();
+                    is_shark_name(&reading.device_name)
+                        .then(|| panel_transport(&sharks, detected))
+                        .flatten()
+                })
+            });
         reading.native = false;
         self.record_battery(reading).await
     }
@@ -1464,7 +1478,13 @@ impl BridgeService {
         reading.percent = percent;
         let alert = {
             let mut state = self.inner.write().await;
-            if let Some((id, name)) = identified_shark(state.known.devices(), &reading) {
+            let identified = !reading.native && reading.device_name == SHARK_R1;
+            if let Some((id, name)) = identified_shark(
+                state.known.devices(),
+                reading.via.as_deref(),
+                &reading.device_name,
+                reading.native,
+            ) {
                 reading.device_id = id;
                 reading.device_name = name;
             }
@@ -1547,6 +1567,7 @@ impl BridgeService {
                 switch_mode: entry.switch_mode.clone(),
                 via: reading.via.clone(),
                 native: reading.native,
+                identified,
             };
             state.asleep.remove(&reading.device_id);
             // The receiver it came through is not a mouse of its own.
@@ -1596,8 +1617,17 @@ impl BridgeService {
     /// Records a native read of a mouse that reports its settings but no
     /// battery: its row shows them and it counts as awake. The battery list,
     /// and so the tray and the low-battery alert, stay as they were.
-    pub async fn record_native_settings(&self, update: KnownDevice) {
+    pub async fn record_native_settings(&self, mut update: KnownDevice) {
         let mut state = self.inner.write().await;
+        if let Some((id, name)) = identified_shark(
+            state.known.devices(),
+            update.via.as_deref(),
+            &update.name,
+            true,
+        ) {
+            update.id = id;
+            update.name = name;
+        }
         state.asleep.remove(&update.id);
         remember_known(&mut state.known, update);
     }
@@ -1983,25 +2013,49 @@ fn names_match(a: &str, b: &str) -> bool {
 }
 
 const UNIDENTIFIED_SHARK: &str = "Attack Shark mouse (2.4 GHz receiver)";
-const SHARK_MODELS: &[&str] = &["Attack Shark R1", "Attack Shark X3", "Attack Shark X6"];
+const SHARK_R1: &str = "Attack Shark R1";
+const SHARK_MODELS: &[&str] = &[SHARK_R1, "Attack Shark X3", "Attack Shark X6"];
+const SHARK_VENDOR_ID: u16 = 0x1d57;
+
+fn is_shark_name(name: &str) -> bool {
+    name == UNIDENTIFIED_SHARK || SHARK_MODELS.contains(&name)
+}
+
+fn shark_receiver(name: &str, discovered: &[drivers::DetectedMouse]) -> Option<String> {
+    let mut sharks = discovered
+        .iter()
+        .filter(|mouse| is_shark_name(name) && mouse.vendor_id == SHARK_VENDOR_ID);
+    let only = sharks.next()?;
+    sharks.next().is_none().then(|| only.device_id.clone())
+}
+
+fn knows_real_r1(known: &[KnownDevice], via: Option<&str>) -> bool {
+    known.iter().any(|device| {
+        device.identified
+            && device.name == SHARK_R1
+            && (via.is_none() || device.via.as_deref() == via)
+    })
+}
 
 fn is_former_shark_name(old: &str, new: &str) -> bool {
-    old != new
-        && SHARK_MODELS.contains(&new)
-        && (old == UNIDENTIFIED_SHARK || old == "Attack Shark R1")
+    old != new && SHARK_MODELS.contains(&new) && (old == UNIDENTIFIED_SHARK || old == SHARK_R1)
 }
 
 fn is_old_shark_name(old: &KnownDevice, reading: &BatteryReading) -> bool {
     reading.via.is_some()
         && (old.via.is_none() || old.via == reading.via)
+        && !old.identified
         && is_former_shark_name(&old.name, &reading.device_name)
 }
 
-fn identified_shark(known: &[KnownDevice], reading: &BatteryReading) -> Option<(String, String)> {
-    let via = reading.via.as_deref()?;
-    let unsure = reading.device_name == UNIDENTIFIED_SHARK
-        || (reading.native && reading.device_name == "Attack Shark R1");
-    if !unsure {
+fn identified_shark(
+    known: &[KnownDevice],
+    via: Option<&str>,
+    name: &str,
+    native: bool,
+) -> Option<(String, String)> {
+    let via = via?;
+    if name != UNIDENTIFIED_SHARK && !(native && name == SHARK_R1) {
         return None;
     }
     let mut models = known.iter().filter(|device| {
@@ -2191,6 +2245,9 @@ async fn poll_devices(service: &BridgeService, recorded: &mut usize, failed: &mu
             break;
         };
         let outcome = read.await;
+        let link = |name: &str| {
+            read_through(&device_id, &discovered).or_else(|| shark_receiver(name, &discovered))
+        };
         match outcome {
             Ok(Ok(Some(NativeStatus {
                 battery: None,
@@ -2204,15 +2261,16 @@ async fn poll_devices(service: &BridgeService, recorded: &mut usize, failed: &mu
                 service
                     .record_native_settings(KnownDevice {
                         id: device_id.clone(),
-                        name: device_name,
+                        name: device_name.clone(),
                         last_seen: devices::unix_now(),
                         percent: None,
                         charging: None,
                         dpi,
                         polling_rate_hz,
                         switch_mode,
-                        via: read_through(&device_id, &discovered),
+                        via: link(&device_name),
                         native: true,
+                        identified: false,
                     })
                     .await;
                 *recorded += 1;
@@ -2229,14 +2287,21 @@ async fn poll_devices(service: &BridgeService, recorded: &mut usize, failed: &mu
                 // `Logitech:046d:c547`). Recording under the panel's name
                 // for the same physical mouse keeps one entry instead of
                 // duplicate rows; the discovery-shaped entry is dropped.
+                let via = link(battery.reported_name.as_deref().unwrap_or(&device_name));
+                let former = battery
+                    .reported_name
+                    .as_deref()
+                    .is_some_and(|name| is_former_shark_name(name, &device_name));
+                let real_r1 = former
+                    && knows_real_r1(service.inner.read().await.known.devices(), via.as_deref());
                 let reported_name = battery
                     .reported_name
-                    .filter(|name| !is_former_shark_name(name, &device_name));
+                    .filter(|name| !former || (real_r1 && name == SHARK_R1));
                 let record_id = reported_name
                     .as_ref()
                     .map(|name| canonical_battery_identity(&device_id, name))
                     .unwrap_or_else(|| device_id.clone());
-                if record_id != device_id {
+                if record_id != device_id && !former {
                     let mut state = service.inner.write().await;
                     state.battery.remove(&device_id);
                     // The discovery-shaped entry was this same mouse.
@@ -2253,7 +2318,7 @@ async fn poll_devices(service: &BridgeService, recorded: &mut usize, failed: &mu
                     dpi,
                     polling_rate_hz,
                     switch_mode,
-                    via: read_through(&device_id, &discovered),
+                    via,
                     native: true,
                 };
                 if let Err(error) = service.record_battery(reading).await {
@@ -3510,6 +3575,7 @@ mod tests {
                 switch_mode: None,
                 via: None,
                 native: true,
+                identified: false,
             })
             .await;
         let snapshot = bridge.snapshot().await;
@@ -4068,6 +4134,105 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(bridge.snapshot().await.batteries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_identified_attack_shark_mouse_keeps_its_battery_under_an_old_profile_name() {
+        let bridge = BridgeService::new(BridgeConfig::default(), temp_config_path());
+        bridge
+            .record_battery(shark("Attack Shark X3", 10, false))
+            .await
+            .unwrap();
+        let mut state = bridge.inner.write().await;
+        for entry in state.battery.values_mut() {
+            entry.updated_at = Instant::now() - BATTERY_STALE_AFTER - Duration::from_secs(1);
+        }
+        let profiled = [(format!("Attack Shark:{SHARK_R1}"), SHARK_R1.to_owned())];
+        prune_batteries(&mut state.battery, &profiled);
+        assert_eq!(state.battery.len(), 1);
+        prune_batteries(&mut state.battery, &[]);
+        assert!(state.battery.is_empty());
+    }
+
+    #[tokio::test]
+    async fn settings_without_a_battery_do_not_add_a_second_attack_shark_row() {
+        let bridge = BridgeService::new(BridgeConfig::default(), temp_config_path());
+        let mut alerts = 0;
+        for _ in 0..3 {
+            for (name, native) in [("Attack Shark X3", false), (SHARK_R1, true)] {
+                alerts += usize::from(bridge.record_battery(shark(name, 9, native)).await.unwrap());
+                bridge
+                    .record_native_settings(KnownDevice {
+                        id: format!("Attack Shark:{SHARK_R1}"),
+                        name: SHARK_R1.into(),
+                        dpi: Some(1600),
+                        via: Some("Attack Shark:1d57:fa60".into()),
+                        native: true,
+                        ..KnownDevice::default()
+                    })
+                    .await;
+            }
+        }
+        assert_eq!(alerts, 1);
+        assert_eq!(
+            rows(&bridge).await.0,
+            [("Attack Shark X3".to_owned(), Some(9))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_real_r1_keeps_its_row_next_to_an_x3() {
+        let bridge = BridgeService::new(BridgeConfig::default(), temp_config_path());
+        let mut alerts = 0;
+        for (name, percent, native) in [
+            ("Attack Shark X3", 91, false),
+            (SHARK_R1, 8, false),
+            ("Attack Shark X3", 90, false),
+            (SHARK_R1, 7, true),
+            (SHARK_R1, 7, false),
+        ] {
+            alerts += usize::from(
+                bridge
+                    .record_battery(shark(name, percent, native))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let (mut known, _) = rows(&bridge).await;
+        known.sort();
+        assert_eq!(alerts, 1);
+        assert_eq!(
+            known,
+            [
+                (SHARK_R1.to_owned(), Some(7)),
+                ("Attack Shark X3".to_owned(), Some(90))
+            ]
+        );
+        let state = bridge.inner.read().await;
+        let via = Some("Attack Shark:1d57:fa60");
+        assert!(knows_real_r1(state.known.devices(), via));
+        assert!(!knows_real_r1(state.known.devices(), Some("other")));
+    }
+
+    #[test]
+    fn an_attack_shark_keyboard_does_not_hide_the_receiver() {
+        let device = |id: &str, vendor_id, product_id| drivers::DetectedMouse {
+            device_id: id.into(),
+            name: "2.4G Wireless Device".into(),
+            vendor_id,
+            product_id,
+        };
+        let receiver = device("Attack Shark:1d57:fa60", 0x1d57, 0xfa60);
+        let keyboard = device("Attack Shark:3151:5030", 0x3151, 0x5030);
+        let both = [receiver.clone(), keyboard];
+        assert_eq!(read_through("Attack Shark:x", &both), None);
+        assert_eq!(
+            shark_receiver(SHARK_R1, &both).as_deref(),
+            Some("Attack Shark:1d57:fa60")
+        );
+        assert_eq!(shark_receiver("Attack Shark R5 Ultra", &both), None);
+        let cable = device("Attack Shark:1d57:fa55", 0x1d57, 0xfa55);
+        assert_eq!(shark_receiver(SHARK_R1, &[receiver, cable]), None);
     }
 
     #[test]

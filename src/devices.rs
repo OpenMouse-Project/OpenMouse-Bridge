@@ -46,6 +46,8 @@ pub struct KnownDevice {
     /// means the mouse is asleep or out of range rather than unsupported.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identified: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,9 +138,11 @@ impl DeviceStore {
         existing.switch_mode = update.switch_mode.or_else(|| existing.switch_mode.take());
         existing.via = update.via.or_else(|| existing.via.take());
         existing.native |= update.native;
+        existing.identified |= update.identified;
         let mut changed = before.name != existing.name
             || before.via != existing.via
             || before.native != existing.native
+            || before.identified != existing.identified
             || before.percent != existing.percent
             || before.charging != existing.charging
             || before.dpi != existing.dpi
