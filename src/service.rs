@@ -556,6 +556,7 @@ struct BridgeState {
     profile_seeded: bool,
     started_at: Instant,
     last_client_heartbeat: Option<Instant>,
+    unnamed_shark_since: Option<Instant>,
     /// Who currently drives the mouse: Bridge in onboard memory mode or the
     /// web panel in live mode. Tracked by the mode monitor.
     device_mode: DeviceMode,
@@ -857,6 +858,7 @@ impl BridgeService {
                 profile_seeded: false,
                 started_at: Instant::now(),
                 last_client_heartbeat: None,
+                unnamed_shark_since: None,
                 device_mode: DeviceMode::Onboard,
             })),
             macro_library: Arc::new(std::sync::Mutex::new(
@@ -1472,15 +1474,24 @@ impl BridgeService {
             if identified || is_sure_shark(&reading.device_name) {
                 sure.insert(reading.device_name.clone());
             }
-            if !reading.native && reading.device_name == UNIDENTIFIED_SHARK && !sure.is_empty() {
-                return Ok(false);
-            }
-            if let Some(name) = identified_shark(
-                state.known.devices(),
-                &sure,
-                &reading.device_name,
-                reading.native,
-            ) {
+            let unnamed =
+                !reading.native && reading.device_name == UNIDENTIFIED_SHARK && !sure.is_empty();
+            let name = if unnamed {
+                let since = *state.unnamed_shark_since.get_or_insert_with(Instant::now);
+                if since.elapsed() < SHARK_NAME_WAIT {
+                    return Ok(false);
+                }
+                None
+            } else {
+                state.unnamed_shark_since = None;
+                identified_shark(
+                    state.known.devices(),
+                    &sure,
+                    &reading.device_name,
+                    reading.native,
+                )
+            };
+            if let Some(name) = name {
                 reading.device_id = canonical_battery_identity(&reading.device_id, &name);
                 reading.device_name = name;
             }
@@ -2014,6 +2025,7 @@ fn names_match(a: &str, b: &str) -> bool {
 
 const UNIDENTIFIED_SHARK: &str = "Attack Shark mouse (2.4 GHz receiver)";
 const SHARK_R1: &str = "Attack Shark R1";
+const SHARK_NAME_WAIT: Duration = Duration::from_secs(2 * 60);
 
 fn is_sure_shark(name: &str) -> bool {
     matches!(name, "Attack Shark X3" | "Attack Shark X6")
@@ -4271,6 +4283,35 @@ mod tests {
                 ("Attack Shark X3".to_owned(), Some(90))
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn an_attack_shark_mouse_that_never_tells_its_model_still_raises_the_alert() {
+        let bridge = BridgeService::new(BridgeConfig::default(), temp_config_path());
+        let send = async |name, percent, native| {
+            let reading = shark(name, percent, native);
+            bridge.record_battery(reading).await.unwrap()
+        };
+        assert!(!send("Attack Shark X3", 90, false).await);
+        assert!(!send(UNIDENTIFIED_SHARK, 12, false).await);
+        assert_eq!(rows(&bridge).await.0.len(), 1);
+        bridge.inner.write().await.unnamed_shark_since = Some(Instant::now() - SHARK_NAME_WAIT);
+        assert!(send(UNIDENTIFIED_SHARK, 11, false).await);
+        let (mut known, _) = rows(&bridge).await;
+        known.sort();
+        assert_eq!(
+            known,
+            [
+                ("Attack Shark X3".to_owned(), Some(90)),
+                (UNIDENTIFIED_SHARK.to_owned(), Some(11))
+            ]
+        );
+        assert!(!send(SHARK_R1, 10, true).await);
+        assert_eq!(
+            rows(&bridge).await.0,
+            [("Attack Shark X3".to_owned(), Some(10))]
+        );
+        assert!(bridge.inner.read().await.unnamed_shark_since.is_none());
     }
 
     #[test]
