@@ -2053,6 +2053,24 @@ fn sure_sharks(known: &[KnownDevice], config: &BridgeConfig) -> BTreeSet<String>
     known.chain(profiled).collect()
 }
 
+fn known_setting(value: Option<u32>) -> Option<u32> {
+    value.filter(|value| *value > 0)
+}
+
+fn join_batteries(newer: BatteryState, older: BatteryState) -> BatteryState {
+    let mut history: Vec<_> = older.history.into_iter().chain(newer.history).collect();
+    history.sort_by_key(|(at, _)| *at);
+    let extra = history.len().saturating_sub(BATTERY_HISTORY_SAMPLES);
+    BatteryState {
+        last_alert: newer.last_alert.max(older.last_alert),
+        dpi: known_setting(newer.dpi).or(older.dpi),
+        polling_rate_hz: known_setting(newer.polling_rate_hz).or(older.polling_rate_hz),
+        switch_mode: newer.switch_mode.or(older.switch_mode),
+        history: history.into_iter().skip(extra).collect(),
+        ..newer
+    }
+}
+
 fn merge_former_sharks(
     state: &mut BridgeState,
     sure: &BTreeSet<String>,
@@ -2089,8 +2107,8 @@ fn merge_former_sharks(
             last_seen: newer.last_seen,
             percent: newer.percent.or(older.percent),
             charging: newer.charging.or(older.charging),
-            dpi: newer.dpi.or(older.dpi),
-            polling_rate_hz: newer.polling_rate_hz.or(older.polling_rate_hz),
+            dpi: known_setting(newer.dpi).or(older.dpi),
+            polling_rate_hz: known_setting(newer.polling_rate_hz).or(older.polling_rate_hz),
             switch_mode: newer.switch_mode.or(older.switch_mode),
             via: newer.via.or(older.via),
             native: newer.native || older.native,
@@ -2098,15 +2116,11 @@ fn merge_former_sharks(
         });
         if let Some(mut former) = state.battery.remove(&device.id) {
             former.device_name = name.to_owned();
-            let own = state.battery.remove(id);
-            let alerted = own.as_ref().and_then(|own| own.last_alert);
-            former.last_alert = former.last_alert.max(alerted);
-            let last_alert = former.last_alert;
-            let mut kept = match own {
-                Some(own) if own.updated_at >= former.updated_at => own,
-                _ => former,
+            let kept = match state.battery.remove(id) {
+                Some(own) if own.updated_at >= former.updated_at => join_batteries(own, former),
+                Some(own) => join_batteries(former, own),
+                None => former,
             };
-            kept.last_alert = last_alert;
             state.battery.insert(id.to_owned(), kept);
         }
     }
@@ -4465,9 +4479,10 @@ mod tests {
     #[tokio::test]
     async fn merging_two_rows_of_an_attack_shark_mouse_keeps_the_newer_battery_level() {
         let bridge = BridgeService::new(BridgeConfig::default(), temp_config_path());
-        for (name, percent) in [("Attack Shark X3", 90), (UNIDENTIFIED_SHARK, 11)] {
+        for (name, percent, dpi) in [("Attack Shark X3", 90, 1600), (UNIDENTIFIED_SHARK, 11, 0)] {
             bridge.inner.write().await.unnamed_shark_since = Some(Instant::now() - SHARK_NAME_WAIT);
-            let reading = shark(name, percent, false);
+            let mut reading = shark(name, percent, false);
+            reading.dpi = Some(dpi);
             bridge.record_battery(reading).await.unwrap();
         }
         {
@@ -4506,6 +4521,10 @@ mod tests {
             })
             .collect();
         assert_eq!(live, [("Attack Shark X3", 11, true)]);
+        let entry = state.battery.values().next().unwrap();
+        let levels: Vec<_> = entry.history.iter().map(|(_, percent)| *percent).collect();
+        assert_eq!((entry.dpi, levels), (Some(1600), vec![90, 11]));
+        assert_eq!(state.known.devices()[0].dpi, Some(1600));
         let known: Vec<_> = state
             .known
             .devices()
