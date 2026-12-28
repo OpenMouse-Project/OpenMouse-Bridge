@@ -1472,6 +1472,9 @@ impl BridgeService {
             if identified || is_sure_shark(&reading.device_name) {
                 sure.insert(reading.device_name.clone());
             }
+            if !reading.native && reading.device_name == UNIDENTIFIED_SHARK && !sure.is_empty() {
+                return Ok(false);
+            }
             if let Some(name) = identified_shark(
                 state.known.devices(),
                 &sure,
@@ -4235,10 +4238,39 @@ mod tests {
             }
         }
         let (known, _) = rows(&bridge).await;
-        assert_eq!(alerts, 3);
+        assert_eq!(alerts, 2);
         assert!(known.contains(&("Attack Shark X6".to_owned(), Some(80))));
         assert!(keeps_shark_row(&bridge, "Attack Shark X3").await);
         assert!(!keeps_shark_row(&bridge, "2.4G Wireless Device").await);
+    }
+
+    #[tokio::test]
+    async fn opening_a_second_attack_shark_mouse_leaves_the_battery_of_the_first_alone() {
+        let bridge = BridgeService::new(BridgeConfig::default(), temp_config_path());
+        let mut alerts = Vec::new();
+        for (name, percent) in [
+            ("Attack Shark X3", 90),
+            (UNIDENTIFIED_SHARK, 12),
+            ("Attack Shark R1", 12),
+        ] {
+            if bridge
+                .record_battery(shark(name, percent, false))
+                .await
+                .unwrap()
+            {
+                alerts.push(name);
+            }
+        }
+        let (mut known, _) = rows(&bridge).await;
+        known.sort();
+        assert_eq!(alerts, ["Attack Shark R1"]);
+        assert_eq!(
+            known,
+            [
+                ("Attack Shark R1".to_owned(), Some(12)),
+                ("Attack Shark X3".to_owned(), Some(90))
+            ]
+        );
     }
 
     #[test]
