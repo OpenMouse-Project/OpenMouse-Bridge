@@ -1464,6 +1464,14 @@ impl BridgeService {
         reading.percent = percent;
         let alert = {
             let mut state = self.inner.write().await;
+            if let Some((id, name)) = identified_shark(
+                state.known.devices(),
+                &reading.device_name,
+                reading.via.as_deref(),
+            ) {
+                reading.device_id = id;
+                reading.device_name = name;
+            }
             let threshold = state.config.battery_threshold_percent;
             let cooldown = Duration::from_secs(state.config.alert_cooldown_minutes * 60);
             let previous = state.battery.get(&reading.device_id);
@@ -1549,11 +1557,16 @@ impl BridgeService {
                 .known
                 .devices()
                 .iter()
-                .filter(|device| device.id != update.id && names_match(&device.name, &update.name))
+                .filter(|device| {
+                    device.id != update.id
+                        && (names_match(&device.name, &update.name)
+                            || is_old_shark_name(device, &update))
+                })
                 .map(|device| device.id.clone())
                 .collect();
             for id in duplicates {
                 state.known.forget(&id);
+                state.battery.remove(&id);
             }
             remember_known(&mut state.known, update);
             if forgot_receiver {
@@ -1960,6 +1973,42 @@ fn names_match(a: &str, b: &str) -> bool {
         (&b, &a)
     };
     short.len() >= 2 && short.iter().all(|word| long.contains(word))
+}
+
+const UNIDENTIFIED_SHARK: &str = "Attack Shark mouse (2.4 GHz receiver)";
+const SHARK_MODELS: &[&str] = &[
+    "Attack Shark R1",
+    "Attack Shark X3",
+    "Attack Shark X6",
+    "Attack Shark X11",
+];
+
+fn is_old_shark_name(old: &KnownDevice, new: &KnownDevice) -> bool {
+    let same_receiver = old.via.is_some() && old.via == new.via;
+    same_receiver
+        && match old.name.as_str() {
+            UNIDENTIFIED_SHARK => SHARK_MODELS.contains(&new.name.as_str()),
+            "Attack Shark R1" => matches!(new.name.as_str(), "Attack Shark X3" | "Attack Shark X6"),
+            _ => false,
+        }
+}
+
+fn identified_shark(
+    known: &[KnownDevice],
+    name: &str,
+    via: Option<&str>,
+) -> Option<(String, String)> {
+    if name != UNIDENTIFIED_SHARK || via.is_none() {
+        return None;
+    }
+    let mut models = known.iter().filter(|device| {
+        device.via.as_deref() == via && SHARK_MODELS.contains(&device.name.as_str())
+    });
+    let only = models.next()?;
+    models
+        .next()
+        .is_none()
+        .then(|| (only.id.clone(), only.name.clone()))
 }
 
 /// Whether a mouse found on the bus is the remembered `device`: the same id,
@@ -3915,6 +3964,72 @@ mod tests {
             remember_detected(&mut state.known, std::slice::from_ref(&scan));
         }
         assert_eq!(bridge.snapshot().await.known_devices.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_attack_shark_mouse_keeps_one_row_while_its_model_is_found_out() {
+        let bridge = BridgeService::new(BridgeConfig::default(), temp_config_path());
+        let shark = |name: &str, percent| BatteryReading {
+            via: Some("Attack Shark:1d57:fa60".into()),
+            ..reading(&format!("Attack Shark:{name}"), name, percent)
+        };
+        let rows = |snapshot: BridgeSnapshot| {
+            let known: Vec<_> = snapshot
+                .known_devices
+                .into_iter()
+                .map(|device| (device.name, device.percent))
+                .collect();
+            let batteries: Vec<_> = snapshot
+                .batteries
+                .into_iter()
+                .map(|battery| battery.device_name)
+                .collect();
+            (known, batteries)
+        };
+        for (name, percent) in [
+            ("Attack Shark R1", 80),
+            (UNIDENTIFIED_SHARK, 79),
+            ("Attack Shark X3", 78),
+            (UNIDENTIFIED_SHARK, 77),
+        ] {
+            bridge.record_battery(shark(name, percent)).await.unwrap();
+        }
+        assert_eq!(
+            rows(bridge.snapshot().await),
+            (
+                vec![("Attack Shark X3".to_owned(), Some(77))],
+                vec!["Attack Shark X3".to_owned()]
+            )
+        );
+
+        bridge
+            .record_battery(shark("Attack Shark R1", 50))
+            .await
+            .unwrap();
+        bridge
+            .record_battery(shark(UNIDENTIFIED_SHARK, 49))
+            .await
+            .unwrap();
+        assert_eq!(rows(bridge.snapshot().await).0.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_attack_shark_mouse_on_another_receiver_keeps_its_own_row() {
+        let bridge = BridgeService::new(BridgeConfig::default(), temp_config_path());
+        for (name, via) in [
+            ("Attack Shark R1", Some("Attack Shark:one")),
+            ("Attack Shark X3", Some("Attack Shark:two")),
+            (UNIDENTIFIED_SHARK, None),
+        ] {
+            bridge
+                .record_battery(BatteryReading {
+                    via: via.map(str::to_owned),
+                    ..reading(&format!("Attack Shark:{name}"), name, 60)
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(bridge.snapshot().await.known_devices.len(), 3);
     }
 
     fn battery_entry(age: Duration) -> BatteryState {
