@@ -20,6 +20,7 @@ use crate::config::ApplicationProfile;
 
 pub(crate) mod automation;
 mod bluetooth;
+pub mod dareu_effects;
 
 /// A native automation error with the parts that only mean Bridge has no driver
 /// for a mouse removed, or `None` if that was all it said.

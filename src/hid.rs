@@ -1157,6 +1157,9 @@ impl HidSession {
                     }
                 }
             }
+            if feature && open.vendor_id == 0x260D && crate::drivers::dareu_effects::pause_for_ms(1200) {
+                std::thread::sleep(std::time::Duration::from_millis(45));
+            }
             let result = path
                 .device
                 .lock()
@@ -1268,6 +1271,9 @@ impl HidSession {
             available = true;
             let mut data = vec![0; buffer_len];
             data[0] = report_id;
+            if open.vendor_id == 0x260D && crate::drivers::dareu_effects::pause_for_ms(1200) {
+                std::thread::sleep(std::time::Duration::from_millis(45));
+            }
             let result = path
                 .device
                 .lock()
