@@ -4,7 +4,10 @@
 //! System Settings > Privacy & Security > Accessibility; without that the
 //! events are dropped silently, so `prepare` checks and asks for it.
 
-use std::sync::{Mutex, PoisonError};
+use std::{
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
@@ -16,6 +19,9 @@ use super::{Action, HeldKeys, KeyAction, Step, keymap};
 
 /// The keys held down, counted, so a modifier two buttons share is not let go early.
 static HELD: Mutex<HeldKeys> = Mutex::new(HeldKeys::new());
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+static LAST_CLICK: Mutex<Option<(u8, Instant, i64)>> = Mutex::new(None);
 
 /// Asks macOS to let Bridge post input, which shows its permission prompt the first time.
 pub fn prepare() {
@@ -89,6 +95,18 @@ fn press(action: Action, down: bool) {
     }
 }
 
+fn click_count(bit: u8, down: bool) -> i64 {
+    let mut last = LAST_CLICK.lock().unwrap_or_else(PoisonError::into_inner);
+    if down {
+        let count = match *last {
+            Some((button, at, count)) if button == bit && at.elapsed() < DOUBLE_CLICK => count + 1,
+            _ => 1,
+        };
+        *last = Some((bit, Instant::now(), count));
+    }
+    last.map_or(1, |(_, _, count)| count)
+}
+
 fn side(bit: u8, down: bool) {
     let position =
         CGEvent::new(None).map_or(CGPoint::ZERO, |event| CGEvent::location(Some(&event)));
@@ -107,6 +125,11 @@ fn side(bit: u8, down: bool) {
                 Some(&event),
                 CGEventField::MouseEventButtonNumber,
                 i64::from(number),
+            );
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::MouseEventClickState,
+                click_count(bit, down),
             );
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
         }

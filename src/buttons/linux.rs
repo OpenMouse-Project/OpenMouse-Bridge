@@ -51,6 +51,7 @@ struct Devices {
     mouse: File,
     /// The keys held down, counted, so a modifier two buttons share is not let go early.
     held: HeldKeys,
+    mouse_was_last: bool,
 }
 
 /// Made on first use and kept until Bridge exits; closing the files removes the devices.
@@ -85,6 +86,7 @@ fn create() -> Result<Devices> {
         keyboard,
         mouse,
         held: HeldKeys::new(),
+        mouse_was_last: false,
     })
 }
 
@@ -138,6 +140,11 @@ pub fn execute(step: Step) {
     let Some(devices) = devices.as_mut() else {
         return;
     };
+    let mouse = matches!(step, Step::SideDown(_) | Step::SideUp(_));
+    if devices.mouse_was_last != mouse {
+        devices.mouse_was_last = mouse;
+        thread::sleep(Duration::from_millis(5));
+    }
     match step {
         Step::Down(action) => press(devices, action, true),
         Step::Up(action) => press(devices, action, false),
