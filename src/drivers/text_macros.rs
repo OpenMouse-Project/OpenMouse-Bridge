@@ -44,16 +44,16 @@ fn load_from_disk() -> Vec<TextMacroEntry> {
     serde_json::from_str::<Vec<TextMacroEntry>>(&raw).unwrap_or_default()
 }
 
-fn save_to_disk(entries: &[TextMacroEntry]) {
+fn save_to_disk(entries: &[TextMacroEntry]) -> Result<(), String> {
     let Some(path) = store_path() else {
-        return;
+        return Err("Could not determine OpenMouse config directory".into());
     };
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
     }
-    if let Ok(json) = serde_json::to_string_pretty(entries) {
-        let _ = std::fs::write(path, json);
-    }
+    let json = serde_json::to_string_pretty(entries)
+        .map_err(|e| format!("Failed to serialize text macros: {e}"))?;
+    std::fs::write(path, json).map_err(|e| format!("Failed to write text macros: {e}"))
 }
 
 fn state() -> &'static RwLock<Vec<TextMacroEntry>> {
@@ -81,16 +81,16 @@ pub fn list_text_macros() -> TextMacroListPayload {
     TextMacroListPayload { macros }
 }
 
-pub fn set_text_macros(payload: TextMacroListPayload) -> TextMacroListPayload {
+pub fn set_text_macros(payload: TextMacroListPayload) -> Result<TextMacroListPayload, String> {
     let sanitized: Vec<TextMacroEntry> = payload
         .macros
         .into_iter()
         .filter(|m| !m.id.trim().is_empty())
         .collect();
     if let Ok(mut guard) = state().write() {
+        save_to_disk(&sanitized)?;
         *guard = sanitized.clone();
         clear_held_trigger();
-        save_to_disk(&sanitized);
         if sanitized
             .iter()
             .any(|m| m.enabled && !m.text.is_empty() && m.vk != 0)
@@ -100,13 +100,13 @@ pub fn set_text_macros(payload: TextMacroListPayload) -> TextMacroListPayload {
             stop_hook();
         }
     }
-    TextMacroListPayload { macros: sanitized }
+    Ok(TextMacroListPayload { macros: sanitized })
 }
 
 #[cfg(target_os = "windows")]
 mod win_hook {
     use super::state;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{HANDLE, HGLOBAL, LPARAM, LRESULT, WPARAM};
@@ -131,6 +131,7 @@ mod win_hook {
     const CF_UNICODETEXT: u32 = 13;
     static TX: OnceLock<Sender<String>> = OnceLock::new();
     static HOOK_THREAD_ID: Mutex<Option<u32>> = Mutex::new(None);
+    static HOOK_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
     static HELD_TRIGGER_VK: AtomicU32 = AtomicU32::new(0);
 
     unsafe extern "system" fn ll_keyboard_proc(
@@ -231,6 +232,9 @@ mod win_hook {
         utf16.push(0);
         if !write_clipboard_utf16(&utf16) {
             tracing::warn!("text_macros: failed to write clipboard");
+            if let Some(prev_buf) = prev {
+                let _ = write_clipboard_utf16(&prev_buf);
+            }
             return;
         }
         let seq_after_write = unsafe { GetClipboardSequenceNumber() };
@@ -292,6 +296,13 @@ mod win_hook {
             )
         };
         tracing::info!(sent, "text_macros: Ctrl+V paste sent");
+        if sent != ctrl_v.len() as u32 {
+            tracing::warn!(
+                expected = ctrl_v.len(),
+                sent,
+                "text_macros: SendInput incomplete"
+            );
+        }
         if let Some(prev_buf) = prev {
             std::thread::sleep(std::time::Duration::from_millis(90));
             if unsafe { GetClipboardSequenceNumber() } == seq_after_write {
@@ -321,6 +332,7 @@ mod win_hook {
 
     pub fn ensure_hook_started() {
         ensure_sender_started();
+        HOOK_STOP_REQUESTED.store(false, Ordering::Release);
         let Ok(mut guard) = HOOK_THREAD_ID.lock() else {
             return;
         };
@@ -342,6 +354,13 @@ mod win_hook {
                     tracing::warn!("text_macros: failed to install WH_KEYBOARD_LL hook");
                     return;
                 }
+                if HOOK_STOP_REQUESTED.load(Ordering::Acquire) {
+                    UnhookWindowsHookEx(hook);
+                    if let Ok(mut g) = HOOK_THREAD_ID.lock() {
+                        *g = None;
+                    }
+                    return;
+                }
                 if let Ok(mut g) = HOOK_THREAD_ID.lock() {
                     *g = Some(tid);
                 }
@@ -361,6 +380,7 @@ mod win_hook {
     }
 
     pub fn stop_hook() {
+        HOOK_STOP_REQUESTED.store(true, Ordering::Release);
         let tid = HOOK_THREAD_ID
             .lock()
             .ok()

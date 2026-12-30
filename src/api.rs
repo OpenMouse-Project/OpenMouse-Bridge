@@ -232,8 +232,11 @@ async fn get_dareu_text_macros() -> Json<crate::drivers::text_macros::TextMacroL
 
 async fn set_dareu_text_macros(
     Json(payload): Json<crate::drivers::text_macros::TextMacroListPayload>,
-) -> Json<crate::drivers::text_macros::TextMacroListPayload> {
-    Json(crate::drivers::text_macros::set_text_macros(payload))
+) -> Result<Json<crate::drivers::text_macros::TextMacroListPayload>, (axum::http::StatusCode, String)>
+{
+    crate::drivers::text_macros::set_text_macros(payload)
+        .map(Json)
+        .map_err(|err| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, err))
 }
 
 async fn handshake(State(service): State<BridgeService>) -> Json<ApiResult> {

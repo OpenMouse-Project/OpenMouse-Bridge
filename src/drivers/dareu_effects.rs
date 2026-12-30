@@ -331,21 +331,19 @@ fn enter_streaming_effect(
     bri_pkt[4] = profile_id;
     bri_pkt[6] = 1;
     bri_pkt[7] = hw_bri;
-    if send_feature(dev, &bri_pkt) {
-        std::thread::sleep(Duration::from_millis(if is_dongle { 50 } else { 8 }));
-        let mut rx = [0u8; 65];
-        for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(if is_dongle { 10 } else { 4 }));
-            rx[0] = 0x00;
-            if let Ok(n) = dev.get_feature_report(&mut rx) {
-                let slice = if n >= 65 { &rx[1..65] } else { &rx[..n] };
-                if slice.len() >= 4
-                    && (slice[0] & 0x0F) == 2
-                    && slice[2] == 3
-                    && (slice[3] & 0x7F) == 3
-                {
-                    break;
-                }
+    if !send_feature(dev, &bri_pkt) {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(if is_dongle { 50 } else { 8 }));
+    let mut rx = [0u8; 65];
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(if is_dongle { 10 } else { 4 }));
+        rx[0] = 0x00;
+        if let Ok(n) = dev.get_feature_report(&mut rx) {
+            let slice = if n >= 65 { &rx[1..65] } else { &rx[..n] };
+            if slice.len() >= 4 && (slice[0] & 0x0F) == 2 && slice[2] == 3 && (slice[3] & 0x7F) == 3
+            {
+                break;
             }
         }
     }
