@@ -5,10 +5,12 @@
 //! events are dropped silently, so `prepare` checks and asks for it.
 
 use std::{
+    collections::BTreeMap,
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
+use objc2_app_kit::NSEvent;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventTapLocation, CGEventType, CGMouseButton,
@@ -20,8 +22,18 @@ use super::{Action, HeldKeys, KeyAction, Step, keymap};
 /// The keys held down, counted, so a modifier two buttons share is not let go early.
 static HELD: Mutex<HeldKeys> = Mutex::new(HeldKeys::new());
 
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
-static LAST_CLICK: Mutex<Option<(u8, Instant, i64)>> = Mutex::new(None);
+#[derive(Default)]
+struct ClickState {
+    /// Time and count of the last press per button, to detect multiple clicks.
+    last: BTreeMap<u8, (Instant, i64)>,
+    /// Click count of each button currently held, for its matching release.
+    active: BTreeMap<u8, i64>,
+}
+
+static CLICKS: Mutex<ClickState> = Mutex::new(ClickState {
+    last: BTreeMap::new(),
+    active: BTreeMap::new(),
+});
 
 /// Asks macOS to let Bridge post input, which shows its permission prompt the first time.
 pub fn prepare() {
@@ -96,15 +108,21 @@ fn press(action: Action, down: bool) {
 }
 
 fn click_count(bit: u8, down: bool) -> i64 {
-    let mut last = LAST_CLICK.lock().unwrap_or_else(PoisonError::into_inner);
+    let interval = Duration::from_secs_f64(NSEvent::doubleClickInterval().max(0.0));
+    let mut state = CLICKS.lock().unwrap_or_else(PoisonError::into_inner);
     if down {
-        let count = match *last {
-            Some((button, at, count)) if button == bit && at.elapsed() < DOUBLE_CLICK => count + 1,
-            _ => 1,
-        };
-        *last = Some((bit, Instant::now(), count));
+        let now = Instant::now();
+        let count = state
+            .last
+            .get(&bit)
+            .filter(|(at, _)| now.saturating_duration_since(*at) < interval)
+            .map_or(1, |(_, count)| count + 1);
+        state.last.insert(bit, (now, count));
+        state.active.insert(bit, count);
+        count
+    } else {
+        state.active.remove(&bit).unwrap_or(1)
     }
-    last.map_or(1, |(_, _, count)| count)
 }
 
 fn side(bit: u8, down: bool) {

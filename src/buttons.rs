@@ -698,8 +698,28 @@ mod inject {
     }
 }
 
+/// How many active macros and physical clicks hold each mouse button.
+/// A shared button goes down once and comes up only with the last owner.
+static HELD_BUTTONS: Mutex<HeldKeys> = Mutex::new(HeldKeys::new());
+
 fn execute(step: Step) {
-    inject::execute(step);
+    match step {
+        Step::SideDown(bit) => {
+            let mut held = HELD_BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
+            if held.press(u16::from(bit)) {
+                drop(held);
+                inject::execute(Step::SideDown(bit));
+            }
+        }
+        Step::SideUp(bit) => {
+            let mut held = HELD_BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
+            if held.release(u16::from(bit)) {
+                drop(held);
+                inject::execute(Step::SideUp(bit));
+            }
+        }
+        step => inject::execute(step),
+    }
 }
 
 #[cfg(target_os = "windows")]
