@@ -12,7 +12,7 @@ use objc2_core_graphics::{
     CGPreflightPostEventAccess, CGRequestPostEventAccess,
 };
 
-use super::{Action, BACK, HeldKeys, KeyAction, Step, keymap};
+use super::{Action, HeldKeys, KeyAction, Step, keymap};
 
 /// The keys held down, counted, so a modifier two buttons share is not let go early.
 static HELD: Mutex<HeldKeys> = Mutex::new(HeldKeys::new());
@@ -89,22 +89,24 @@ fn press(action: Action, down: bool) {
     }
 }
 
-/// The side buttons are the mouse's fourth (Back) and fifth (Forward) buttons.
 fn side(bit: u8, down: bool) {
-    let button: u32 = if bit == BACK { 3 } else { 4 };
     let position =
         CGEvent::new(None).map_or(CGPoint::ZERO, |event| CGEvent::location(Some(&event)));
-    let kind = if down {
-        CGEventType::OtherMouseDown
-    } else {
-        CGEventType::OtherMouseUp
+    let number = bit.trailing_zeros();
+    let (kind, button) = match (number, down) {
+        (0, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left),
+        (0, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left),
+        (1, true) => (CGEventType::RightMouseDown, CGMouseButton::Right),
+        (1, false) => (CGEventType::RightMouseUp, CGMouseButton::Right),
+        (_, true) => (CGEventType::OtherMouseDown, CGMouseButton::Center),
+        (_, false) => (CGEventType::OtherMouseUp, CGMouseButton::Center),
     };
-    match CGEvent::new_mouse_event(None, kind, position, CGMouseButton::Center) {
+    match CGEvent::new_mouse_event(None, kind, position, button) {
         Some(event) => {
             CGEvent::set_integer_value_field(
                 Some(&event),
                 CGEventField::MouseEventButtonNumber,
-                i64::from(button),
+                i64::from(number),
             );
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
         }

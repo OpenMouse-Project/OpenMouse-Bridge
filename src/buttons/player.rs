@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct KeyEvent {
-    pub usage: u8,
+    pub usage: u16,
     pub down: bool,
 }
 
@@ -32,7 +32,7 @@ pub struct Player {
     next_at: Option<Instant>,
     last_event: Option<Instant>,
     pass: Option<Instant>,
-    held: Vec<u8>,
+    held: Vec<u16>,
 }
 
 impl Player {
@@ -181,10 +181,10 @@ impl Player {
 mod tests {
     use super::*;
 
-    const A: u8 = 0x04;
-    const B: u8 = 0x05;
+    const A: u16 = 0x04;
+    const B: u16 = 0x05;
 
-    fn ev(usage: u8, down: bool) -> KeyEvent {
+    fn ev(usage: u16, down: bool) -> KeyEvent {
         KeyEvent { usage, down }
     }
 
@@ -204,9 +204,9 @@ mod tests {
         out
     }
 
-    const C: u8 = 0x06;
+    const C: u16 = 0x06;
 
-    fn tap(usage: u8) -> Vec<(KeyEvent, u32)> {
+    fn tap(usage: u16) -> Vec<(KeyEvent, u32)> {
         vec![(ev(usage, true), 10), (ev(usage, false), 0)]
     }
 

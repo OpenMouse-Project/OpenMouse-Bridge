@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{Context, Result};
 
-use super::{Action, BACK, HeldKeys, KeyAction, Step, keymap};
+use super::{Action, HeldKeys, KeyAction, Step, keymap};
 
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
@@ -24,7 +24,6 @@ const EV_REL: u16 = 0x02;
 const REL_X: u16 = 0x00;
 const REL_Y: u16 = 0x01;
 const BTN_LEFT: u16 = 0x110;
-const BTN_SIDE: u16 = 0x113;
 const BTN_EXTRA: u16 = 0x114;
 const BUS_VIRTUAL: u16 = 0x06;
 /// Keyboard codes the keymap can produce all sit below this.
@@ -79,7 +78,7 @@ fn create() -> Result<Devices> {
     let mouse = device(
         "OpenMouse Bridge mouse",
         &[REL_X, REL_Y],
-        [BTN_LEFT, BTN_SIDE, BTN_EXTRA],
+        BTN_LEFT..=BTN_EXTRA,
     )?;
     thread::sleep(Duration::from_millis(200));
     Ok(Devices {
@@ -148,7 +147,7 @@ pub fn execute(step: Step) {
 }
 
 fn side(bit: u8) -> u16 {
-    if bit == BACK { BTN_SIDE } else { BTN_EXTRA }
+    (BTN_LEFT + bit.trailing_zeros() as u16).min(BTN_EXTRA)
 }
 
 /// Modifiers go down before the key and come up after it.

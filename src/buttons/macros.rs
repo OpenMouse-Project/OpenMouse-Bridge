@@ -10,11 +10,11 @@ use serde_json::Value;
 
 use super::player::{KeyEvent, Mode, Player};
 
-pub const PAUSE: u8 = 0;
+pub const PAUSE: u16 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct MacroStep {
-    pub usage: u8,
+    pub usage: u16,
     pub down: bool,
     #[serde(default)]
     pub delay: u32,
@@ -38,7 +38,7 @@ impl MacroBody {
         let all = body.steps.iter().chain(&body.hold).chain(&body.release);
         let mut any = false;
         for step in all.filter(|step| step.usage != PAUSE) {
-            if !super::can_press_alone(step.usage) {
+            if !super::can_play(step.usage) {
                 return None;
             }
             any = true;
@@ -205,6 +205,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::buttons::{BACK, FRONT};
 
     #[test]
     fn a_macro_reads_its_type_and_parts() {
@@ -269,6 +270,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_macro_may_click_the_five_mouse_buttons_and_no_other() {
+        let body =
+            |usage: u16| MacroBody::parse(&json!({ "steps": [{ "usage": usage, "down": true }] }));
+        for usage in 0x0901..=0x0905 {
+            assert_eq!(body(usage).unwrap().steps[0].usage, usage);
+        }
+        assert!(body(0x0900).is_none());
+        assert!(body(0x0906).is_none());
+        let bits: Vec<_> = (0x0900..=0x0906).map(super::super::click_bit).collect();
+        assert_eq!(
+            bits,
+            [
+                None,
+                Some(1),
+                Some(2),
+                Some(4),
+                Some(BACK),
+                Some(FRONT),
+                None
+            ]
+        );
+    }
+
     static SENT: Mutex<Vec<KeyEvent>> = Mutex::new(Vec::new());
 
     fn record(event: KeyEvent) {
@@ -297,8 +322,8 @@ mod tests {
 
     #[test]
     fn a_running_macro_stops_when_its_own_button_changes_and_the_others_run_on() {
-        static SENT: Mutex<Vec<(u8, bool)>> = Mutex::new(Vec::new());
-        let toggle = |usage: u8| {
+        static SENT: Mutex<Vec<(u16, bool)>> = Mutex::new(Vec::new());
+        let toggle = |usage: u16| {
             let steps = json!([{ "usage": usage, "down": true, "delay": 60_000 }, { "usage": usage, "down": false }]);
             let body = json!({ "mode": "toggle", "delays": "after", "steps": steps });
             Arc::new(MacroBody::parse(&body).unwrap())

@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn shutting_down_releases_a_running_macro_and_keeps_the_triggers_off() {
-        static SENT: Mutex<Vec<(u8, bool)>> = Mutex::new(Vec::new());
+        static SENT: Mutex<Vec<(u16, bool)>> = Mutex::new(Vec::new());
         let profile: ApplicationProfile = serde_json::from_value(json!({
             "application": { "name": "Default", "executable": "", "path": "" },
             "device": { "id": "Logitech:Mouse", "name": "Mouse" },
