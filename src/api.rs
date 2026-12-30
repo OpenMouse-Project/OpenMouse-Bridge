@@ -226,8 +226,7 @@ async fn set_dareu_live_effect(
     Json(ApiResult { ok: true })
 }
 
-async fn get_dareu_text_macros(
-) -> Json<crate::drivers::text_macros::TextMacroListPayload> {
+async fn get_dareu_text_macros() -> Json<crate::drivers::text_macros::TextMacroListPayload> {
     Json(crate::drivers::text_macros::list_text_macros())
 }
 

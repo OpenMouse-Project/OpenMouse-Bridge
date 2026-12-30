@@ -315,7 +315,12 @@ fn send_feature(dev: &HidDevice, payload64: &[u8; 64]) -> bool {
     }
 }
 
-fn enter_streaming_effect(dev: &HidDevice, is_dongle: bool, profile_id: u8, brightness_pct: u8) -> bool {
+fn enter_streaming_effect(
+    dev: &HidDevice,
+    is_dongle: bool,
+    profile_id: u8,
+    brightness_pct: u8,
+) -> bool {
     let hw_bri = (((brightness_pct.clamp(5, 100) as f64) / 100.0) * 255.0).round() as u8;
     // Set Region 1 hardware brightness (0x3/0x03) before entering Effect 18
     let mut bri_pkt = [0u8; 64];
@@ -364,10 +369,7 @@ fn enter_streaming_effect(dev: &HidDevice, is_dongle: bool, profile_id: u8, brig
         rx[0] = 0x00;
         if let Ok(n) = dev.get_feature_report(&mut rx) {
             let slice = if n >= 65 { &rx[1..65] } else { &rx[..n] };
-            if slice.len() >= 4
-                && (slice[0] & 0x0F) == 2
-                && slice[2] == 3
-                && (slice[3] & 0x7F) == 2
+            if slice.len() >= 4 && (slice[0] & 0x0F) == 2 && slice[2] == 3 && (slice[3] & 0x7F) == 2
             {
                 return true;
             }
@@ -634,12 +636,16 @@ fn render_frame(
 
                     // Distance from Mario's head & body (sub-pixel anti-aliased)
                     let dx = (cf - mario_x).abs();
-                    let body_w = (1.0 - dx / 1.35).max(0.0) * (1.0 - (rf - mario_y).abs() / 1.1).max(0.0);
-                    let cap_w = (1.0 - dx / 1.25).max(0.0) * (1.0 - (rf - (mario_y - 1.0)).abs() / 1.0).max(0.0);
+                    let body_w =
+                        (1.0 - dx / 1.35).max(0.0) * (1.0 - (rf - mario_y).abs() / 1.1).max(0.0);
+                    let cap_w = (1.0 - dx / 1.25).max(0.0)
+                        * (1.0 - (rf - (mario_y - 1.0)).abs() / 1.0).max(0.0);
 
                     // Scrolling gold coins at row 2 (col 4 and 10)
-                    let coin1 = (1.0 - (cf - 4.0).abs() / 1.1).max(0.0) * (1.0 - (rf - 1.5).abs() / 1.1).max(0.0);
-                    let coin2 = (1.0 - (cf - 10.0).abs() / 1.1).max(0.0) * (1.0 - (rf - 1.5).abs() / 1.1).max(0.0);
+                    let coin1 = (1.0 - (cf - 4.0).abs() / 1.1).max(0.0)
+                        * (1.0 - (rf - 1.5).abs() / 1.1).max(0.0);
+                    let coin2 = (1.0 - (cf - 10.0).abs() / 1.1).max(0.0)
+                        * (1.0 - (rf - 1.5).abs() / 1.1).max(0.0);
                     let coin_glow = (coin1 + coin2).min(1.0) * (0.65 + 0.35 * (t * 5.0).sin());
 
                     // Drifting white clouds on row 0
@@ -733,7 +739,11 @@ fn worker_loop() {
             let profile_id = cfg.profile_id.unwrap_or(1);
             for (dev, is_dongle) in candidates {
                 if enter_streaming_effect(&dev, is_dongle, profile_id, cfg.brightness) {
-                    info!(is_dongle, brightness = cfg.brightness, "dareu_effects: active Dareu HID device verified");
+                    info!(
+                        is_dongle,
+                        brightness = cfg.brightness,
+                        "dareu_effects: active Dareu HID device verified"
+                    );
                     dev_opt = Some((dev, is_dongle));
                     initialized_gen = gen_now;
                     last_rows = None;

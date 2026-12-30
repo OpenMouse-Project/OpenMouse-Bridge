@@ -61,7 +61,10 @@ fn state() -> &'static RwLock<Vec<TextMacroEntry>> {
     INITIALIZED.get_or_init(|| {
         let has_enabled = lock
             .read()
-            .map(|list| list.iter().any(|m| m.enabled && !m.text.is_empty() && m.vk != 0))
+            .map(|list| {
+                list.iter()
+                    .any(|m| m.enabled && !m.text.is_empty() && m.vk != 0)
+            })
             .unwrap_or(false);
         if has_enabled {
             ensure_hook_started();
@@ -112,14 +115,16 @@ mod win_hook {
         OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
+        CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
+        PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
         WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
@@ -329,12 +334,7 @@ mod win_hook {
             .spawn(|| unsafe {
                 let tid = GetCurrentThreadId();
                 let hmod = GetModuleHandleW(std::ptr::null());
-                let hook = SetWindowsHookExW(
-                    WH_KEYBOARD_LL,
-                    Some(ll_keyboard_proc),
-                    hmod,
-                    0,
-                );
+                let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0);
                 if hook.is_null() {
                     if let Ok(mut g) = HOOK_THREAD_ID.lock() {
                         *g = None;
