@@ -114,8 +114,8 @@ pub fn set_live_effect(req: DareuLiveEffectRequest) {
         let mut guard = state_lock().lock().unwrap();
         guard.config = req;
         guard.generation = generation;
+        RUNNING.store(active, Ordering::SeqCst);
     }
-    RUNNING.store(active, Ordering::SeqCst);
 
     if active
         && WORKER_SPAWNED
@@ -143,13 +143,12 @@ fn open_dareu_candidates() -> Vec<(HidDevice, bool)> {
         if (pid == DAREU_WIRED_PID || pid == DAREU_DONGLE_PID)
             && info.usage_page() == DAREU_USAGE_PAGE
             && info.usage() == DAREU_USAGE
+            && let Ok(dev) = info.open_device(&api)
         {
-            if let Ok(dev) = info.open_device(&api) {
-                if pid == DAREU_WIRED_PID {
-                    wired.push((dev, false));
-                } else {
-                    dongle.push((dev, true));
-                }
+            if pid == DAREU_WIRED_PID {
+                wired.push((dev, false));
+            } else {
+                dongle.push((dev, true));
             }
         }
     }
@@ -532,7 +531,7 @@ fn render_frame(
                 }
                 "rain" => {
                     let d = rain_drops[c] - rf;
-                    let k = if d >= 0.0 && d < 3.2 {
+                    let k = if (0.0..3.2).contains(&d) {
                         1.0 - d / 3.2
                     } else {
                         0.0
@@ -769,10 +768,10 @@ fn worker_loop() {
 
         let mut send_ok = true;
         for (r, row_bytes) in rows.iter().enumerate() {
-            if let Some(prev) = last_rows.as_ref() {
-                if &prev[r] == row_bytes {
-                    continue;
-                }
+            if let Some(prev) = last_rows.as_ref()
+                && &prev[r] == row_bytes
+            {
+                continue;
             }
             let mut pkt = [0u8; 64];
             pkt[0] = target;

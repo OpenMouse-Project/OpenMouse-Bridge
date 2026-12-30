@@ -86,15 +86,16 @@ pub fn set_text_macros(payload: TextMacroListPayload) -> TextMacroListPayload {
         .collect();
     if let Ok(mut guard) = state().write() {
         *guard = sanitized.clone();
-    }
-    save_to_disk(&sanitized);
-    if sanitized
-        .iter()
-        .any(|m| m.enabled && !m.text.is_empty() && m.vk != 0)
-    {
-        ensure_hook_started();
-    } else {
-        stop_hook();
+        clear_held_trigger();
+        save_to_disk(&sanitized);
+        if sanitized
+            .iter()
+            .any(|m| m.enabled && !m.text.is_empty() && m.vk != 0)
+        {
+            ensure_hook_started();
+        } else {
+            stop_hook();
+        }
     }
     TextMacroListPayload { macros: sanitized }
 }
@@ -107,7 +108,8 @@ mod win_hook {
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{HANDLE, HGLOBAL, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -139,91 +141,94 @@ mod win_hook {
                 || msg_id == WM_SYSKEYUP)
         {
             let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            if (kb.flags & LLKHF_INJECTED) == 0 {
-                if let Ok(guard) = state().read() {
-                    if let Some(entry) = guard
-                        .iter()
-                        .find(|m| m.enabled && m.vk == kb.vkCode && !m.text.is_empty())
-                    {
-                        if msg_id == WM_KEYDOWN || msg_id == WM_SYSKEYDOWN {
-                            if HELD_TRIGGER_VK.swap(kb.vkCode, Ordering::AcqRel) != kb.vkCode {
-                                tracing::info!(vk = kb.vkCode, id = %entry.id, "text_macros: trigger matched");
-                                if let Some(tx) = TX.get() {
-                                    let _ = tx.send(entry.text.clone());
-                                }
-                            }
-                        } else {
-                            let _ = HELD_TRIGGER_VK.compare_exchange(
-                                kb.vkCode,
-                                0,
-                                Ordering::AcqRel,
-                                Ordering::Relaxed,
-                            );
+            if (kb.flags & LLKHF_INJECTED) == 0
+                && let Ok(guard) = state().read()
+                && let Some(entry) = guard
+                    .iter()
+                    .find(|m| m.enabled && m.vk == kb.vkCode && !m.text.is_empty())
+            {
+                if msg_id == WM_KEYDOWN || msg_id == WM_SYSKEYDOWN {
+                    if HELD_TRIGGER_VK.swap(kb.vkCode, Ordering::AcqRel) != kb.vkCode {
+                        tracing::info!(vk = kb.vkCode, id = %entry.id, "text_macros: trigger matched");
+                        if let Some(tx) = TX.get() {
+                            let _ = tx.send(entry.text.clone());
                         }
-                        return 1;
                     }
+                } else {
+                    let _ = HELD_TRIGGER_VK.compare_exchange(
+                        kb.vkCode,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
                 }
+                return 1;
             }
         }
         unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
     }
 
-    unsafe fn read_clipboard_utf16() -> Option<Vec<u16>> {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
-        }
-        let handle = GetClipboardData(CF_UNICODETEXT);
-        let mut out = None;
-        if !handle.is_null() {
-            let ptr = GlobalLock(handle as HGLOBAL) as *const u16;
-            if !ptr.is_null() {
-                let mut len = 0usize;
-                while *ptr.add(len) != 0 && len < 1_000_000 {
-                    len += 1;
-                }
-                let mut buf = Vec::with_capacity(len + 1);
-                buf.extend_from_slice(std::slice::from_raw_parts(ptr, len));
-                buf.push(0);
-                out = Some(buf);
-                GlobalUnlock(handle as HGLOBAL);
+    fn read_clipboard_utf16() -> Option<Vec<u16>> {
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
             }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            let mut out = None;
+            if !handle.is_null() {
+                let ptr = GlobalLock(handle as HGLOBAL) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 && len < 1_000_000 {
+                        len += 1;
+                    }
+                    let mut buf = Vec::with_capacity(len + 1);
+                    buf.extend_from_slice(std::slice::from_raw_parts(ptr, len));
+                    buf.push(0);
+                    out = Some(buf);
+                    GlobalUnlock(handle as HGLOBAL);
+                }
+            }
+            CloseClipboard();
+            out
         }
-        CloseClipboard();
-        out
     }
 
-    unsafe fn write_clipboard_utf16(utf16_nul: &[u16]) -> bool {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return false;
-        }
-        EmptyClipboard();
-        let bytes = utf16_nul.len() * std::mem::size_of::<u16>();
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if hmem.is_null() {
+    fn write_clipboard_utf16(utf16_nul: &[u16]) -> bool {
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return false;
+            }
+            EmptyClipboard();
+            let bytes = std::mem::size_of_val(utf16_nul);
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            let dst = GlobalLock(hmem) as *mut u16;
+            if dst.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(utf16_nul.as_ptr(), dst, utf16_nul.len());
+            GlobalUnlock(hmem);
+            let ok = !SetClipboardData(CF_UNICODETEXT, hmem as HANDLE).is_null();
             CloseClipboard();
-            return false;
+            ok
         }
-        let dst = GlobalLock(hmem) as *mut u16;
-        if dst.is_null() {
-            CloseClipboard();
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(utf16_nul.as_ptr(), dst, utf16_nul.len());
-        GlobalUnlock(hmem);
-        let ok = !SetClipboardData(CF_UNICODETEXT, hmem as HANDLE).is_null();
-        CloseClipboard();
-        ok
     }
 
     fn send_unicode_text(text: &str) {
         std::thread::sleep(std::time::Duration::from_millis(15));
-        let prev = unsafe { read_clipboard_utf16() };
+        let prev = read_clipboard_utf16();
         let mut utf16: Vec<u16> = text.encode_utf16().collect();
         utf16.push(0);
-        if !unsafe { write_clipboard_utf16(&utf16) } {
+        if !write_clipboard_utf16(&utf16) {
             tracing::warn!("text_macros: failed to write clipboard");
             return;
         }
+        let seq_after_write = unsafe { GetClipboardSequenceNumber() };
         let ctrl_v = [
             INPUT {
                 r#type: INPUT_KEYBOARD,
@@ -284,8 +289,14 @@ mod win_hook {
         tracing::info!(sent, "text_macros: Ctrl+V paste sent");
         if let Some(prev_buf) = prev {
             std::thread::sleep(std::time::Duration::from_millis(90));
-            let _ = unsafe { write_clipboard_utf16(&prev_buf) };
+            if unsafe { GetClipboardSequenceNumber() } == seq_after_write {
+                let _ = write_clipboard_utf16(&prev_buf);
+            }
         }
+    }
+
+    pub fn clear_held_trigger() {
+        HELD_TRIGGER_VK.store(0, Ordering::Release);
     }
 
     fn ensure_sender_started() {
@@ -364,7 +375,10 @@ mod win_hook {
 }
 
 #[cfg(target_os = "windows")]
-use win_hook::{ensure_hook_started, stop_hook};
+use win_hook::{clear_held_trigger, ensure_hook_started, stop_hook};
+
+#[cfg(not(target_os = "windows"))]
+fn clear_held_trigger() {}
 
 #[cfg(not(target_os = "windows"))]
 fn ensure_hook_started() {}
