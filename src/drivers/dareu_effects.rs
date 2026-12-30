@@ -157,6 +157,152 @@ fn open_dareu_candidates() -> Vec<(HidDevice, bool)> {
     wired
 }
 
+fn transact_dareu(
+    dev: &HidDevice,
+    target: u8,
+    is_dongle: bool,
+    size: u8,
+    class: u8,
+    cmd: u8,
+    profile_id: u8,
+) -> Option<[u8; 64]> {
+    let mut pkt = [0u8; 64];
+    pkt[0] = target;
+    pkt[1] = size;
+    pkt[2] = class;
+    pkt[3] = cmd;
+    pkt[4] = profile_id;
+    let mut buf = [0u8; 65];
+    buf[0] = 0x00;
+    buf[1..65].copy_from_slice(&pkt);
+    if dev.send_feature_report(&buf).is_err() {
+        return None;
+    }
+    std::thread::sleep(Duration::from_millis(if is_dongle { 45 } else { 6 }));
+    let mut rx = [0u8; 65];
+    let expected_cmd = cmd & 0x7F;
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_millis(if is_dongle { 15 } else { 5 }));
+        rx[0] = 0x00;
+        match dev.get_feature_report(&mut rx) {
+            Ok(n) => {
+                let slice = if n >= 65 { &rx[1..65] } else { &rx[..n] };
+                if slice.len() >= 8
+                    && (slice[0] & 0x0F) == 2
+                    && slice[2] == class
+                    && (slice[3] & 0x7F) == expected_cmd
+                {
+                    let mut out = [0u8; 64];
+                    out.copy_from_slice(&slice[..64]);
+                    return Some(out);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+pub fn add_detected_keyboards(mice: &mut Vec<super::DetectedMouse>) {
+    let Ok(api) = HidApi::new() else {
+        return;
+    };
+    let mut has_wired = false;
+    let mut has_dongle = false;
+    for info in api.device_list() {
+        if info.vendor_id() != DAREU_VID
+            || info.usage_page() != DAREU_USAGE_PAGE
+            || info.usage() != DAREU_USAGE
+        {
+            continue;
+        }
+        if info.product_id() == DAREU_WIRED_PID {
+            has_wired = true;
+        } else if info.product_id() == DAREU_DONGLE_PID {
+            has_dongle = true;
+        }
+    }
+    if has_wired || has_dongle {
+        mice.push(super::DetectedMouse {
+            device_id: "dareu:ek75-pro".to_string(),
+            name: "Dareu EK75 PRO".to_string(),
+            vendor_id: DAREU_VID,
+            product_id: if has_wired {
+                DAREU_WIRED_PID
+            } else {
+                DAREU_DONGLE_PID
+            },
+        });
+    }
+}
+
+pub fn read_keyboard_status() -> anyhow::Result<Option<super::NativeStatus>> {
+    if RUNNING.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
+    let candidates = open_dareu_candidates();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    for (dev, is_dongle) in candidates {
+        let target = if is_dongle {
+            let Some(conn) = transact_dareu(&dev, 0, true, 7, 0, 0xA0, 0) else {
+                continue;
+            };
+            let count = conn[6] as usize;
+            let mut found_slot: Option<u8> = None;
+            for i in 0..count {
+                let pos = 7 + i * 3;
+                if pos + 2 >= conn.len() {
+                    break;
+                }
+                if conn[pos] == 1 {
+                    let pid = ((conn[pos + 1] as u16) << 8) | (conn[pos + 2] as u16);
+                    if pid == DAREU_WIRED_PID {
+                        found_slot = Some(((i + 1) as u8) << 4);
+                        break;
+                    }
+                }
+            }
+            let Some(slot) = found_slot else {
+                continue;
+            };
+            slot
+        } else {
+            if transact_dareu(&dev, 0, false, 0, 0, 0x80, 0).is_none() {
+                continue;
+            }
+            0
+        };
+
+        let Some(bat) = transact_dareu(&dev, target, is_dongle, 3, 7, 0x80, 0) else {
+            continue;
+        };
+        let charging = bat[6] == 1 || !is_dongle;
+        let percent = bat[7].min(100);
+        let polling_rate_hz =
+            transact_dareu(&dev, target, is_dongle, 2, 0, 0x84, 1).and_then(|p| match p[7] {
+                1 => Some(1000),
+                2 => Some(500),
+                4 => Some(250),
+                8 => Some(125),
+                _ => None,
+            });
+        let mode_label = if is_dongle { "2.4G" } else { "Wired" };
+        return Ok(Some(super::NativeStatus {
+            battery: Some(super::NativeBattery {
+                percent,
+                charging,
+                reported_name: Some("Dareu EK75 PRO".to_string()),
+            }),
+            dpi: None,
+            polling_rate_hz,
+            switch_mode: Some(mode_label.to_string()),
+        }));
+    }
+    Err(anyhow::anyhow!("Dareu EK75 PRO did not answer (asleep)"))
+}
+
 fn send_feature(dev: &HidDevice, payload64: &[u8; 64]) -> bool {
     let mut buf = [0u8; 65];
     buf[0] = 0x00;

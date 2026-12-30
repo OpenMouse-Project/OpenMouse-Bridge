@@ -21,6 +21,7 @@ use crate::config::ApplicationProfile;
 pub(crate) mod automation;
 mod bluetooth;
 pub mod dareu_effects;
+pub mod text_macros;
 
 /// A native automation error with the parts that only mean Bridge has no driver
 /// for a mouse removed, or `None` if that was all it said.
@@ -173,6 +174,7 @@ pub fn detect_mice() -> Vec<DetectedMouse> {
     };
     // Bluetooth mice no HID driver reaches, whose battery the system reads.
     bluetooth::add_battery_only_mice(&mut mice);
+    dareu_effects::add_detected_keyboards(&mut mice);
     mice
 }
 
@@ -489,6 +491,9 @@ pub fn read_status(device_id: &str) -> Result<Option<NativeStatus>> {
     ensure_native_ownership()?;
     if brand.eq_ignore_ascii_case(pulsar::BRAND) {
         return pulsar::read_status();
+    }
+    if brand.eq_ignore_ascii_case("dareu") {
+        return dareu_effects::read_keyboard_status();
     }
     // The Attack Shark R5 Ultra is labelled "Delux" by its vendor id. The node
     // helper cannot read it, so it is read natively; a mouse that is not

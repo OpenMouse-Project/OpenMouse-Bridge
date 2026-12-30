@@ -106,6 +106,14 @@ pub fn router(service: BridgeService, origins: &[String]) -> Router {
             "/v1/dareu/live-effect",
             get(get_dareu_live_effect).put(set_dareu_live_effect),
         )
+        .route(
+            "/v1/dareu/text-macros",
+            get({
+                let _ = crate::drivers::text_macros::list_text_macros();
+                get_dareu_text_macros
+            })
+            .put(set_dareu_text_macros),
+        )
         .merge(hid_route)
         .layer(SetResponseHeaderLayer::if_not_present(
             axum::http::HeaderName::from_static("access-control-allow-private-network"),
@@ -216,6 +224,17 @@ async fn set_dareu_live_effect(
 ) -> Json<ApiResult> {
     crate::drivers::dareu_effects::set_live_effect(payload);
     Json(ApiResult { ok: true })
+}
+
+async fn get_dareu_text_macros(
+) -> Json<crate::drivers::text_macros::TextMacroListPayload> {
+    Json(crate::drivers::text_macros::list_text_macros())
+}
+
+async fn set_dareu_text_macros(
+    Json(payload): Json<crate::drivers::text_macros::TextMacroListPayload>,
+) -> Json<crate::drivers::text_macros::TextMacroListPayload> {
+    Json(crate::drivers::text_macros::set_text_macros(payload))
 }
 
 async fn handshake(State(service): State<BridgeService>) -> Json<ApiResult> {

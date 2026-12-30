@@ -1,0 +1,373 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TextMacroEntry {
+    pub id: String,
+    pub name: String,
+    pub vk: u32,
+    pub text: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextMacroListPayload {
+    pub macros: Vec<TextMacroEntry>,
+}
+
+static STATE: OnceLock<RwLock<Vec<TextMacroEntry>>> = OnceLock::new();
+static INITIALIZED: OnceLock<()> = OnceLock::new();
+
+fn store_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(target_os = "windows"))]
+    let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"));
+    base.map(|dir| {
+        dir.join("OpenMouse")
+            .join("OpenMouse Bridge")
+            .join("config")
+            .join("text_macros.json")
+    })
+}
+
+fn load_from_disk() -> Vec<TextMacroEntry> {
+    let Some(path) = store_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<TextMacroEntry>>(&raw).unwrap_or_default()
+}
+
+fn save_to_disk(entries: &[TextMacroEntry]) {
+    let Some(path) = store_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(entries) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn state() -> &'static RwLock<Vec<TextMacroEntry>> {
+    let lock = STATE.get_or_init(|| RwLock::new(load_from_disk()));
+    INITIALIZED.get_or_init(|| {
+        let has_enabled = lock
+            .read()
+            .map(|list| list.iter().any(|m| m.enabled && !m.text.is_empty() && m.vk != 0))
+            .unwrap_or(false);
+        if has_enabled {
+            ensure_hook_started();
+        }
+    });
+    lock
+}
+
+pub fn list_text_macros() -> TextMacroListPayload {
+    let macros = state()
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    TextMacroListPayload { macros }
+}
+
+pub fn set_text_macros(payload: TextMacroListPayload) -> TextMacroListPayload {
+    let sanitized: Vec<TextMacroEntry> = payload
+        .macros
+        .into_iter()
+        .filter(|m| !m.id.trim().is_empty())
+        .collect();
+    if let Ok(mut guard) = state().write() {
+        *guard = sanitized.clone();
+    }
+    save_to_disk(&sanitized);
+    if sanitized
+        .iter()
+        .any(|m| m.enabled && !m.text.is_empty() && m.vk != 0)
+    {
+        ensure_hook_started();
+    } else {
+        stop_hook();
+    }
+    TextMacroListPayload { macros: sanitized }
+}
+
+#[cfg(target_os = "windows")]
+mod win_hook {
+    use super::state;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{HANDLE, HGLOBAL, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
+        TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
+        WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+
+    const CF_UNICODETEXT: u32 = 13;
+    static TX: OnceLock<Sender<String>> = OnceLock::new();
+    static HOOK_THREAD_ID: Mutex<Option<u32>> = Mutex::new(None);
+    static HELD_TRIGGER_VK: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn ll_keyboard_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let msg_id = wparam as u32;
+        if code >= 0
+            && (msg_id == WM_KEYDOWN
+                || msg_id == WM_SYSKEYDOWN
+                || msg_id == WM_KEYUP
+                || msg_id == WM_SYSKEYUP)
+        {
+            let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+            if (kb.flags & LLKHF_INJECTED) == 0 {
+                if let Ok(guard) = state().read() {
+                    if let Some(entry) = guard
+                        .iter()
+                        .find(|m| m.enabled && m.vk == kb.vkCode && !m.text.is_empty())
+                    {
+                        if msg_id == WM_KEYDOWN || msg_id == WM_SYSKEYDOWN {
+                            if HELD_TRIGGER_VK.swap(kb.vkCode, Ordering::AcqRel) != kb.vkCode {
+                                tracing::info!(vk = kb.vkCode, id = %entry.id, "text_macros: trigger matched");
+                                if let Some(tx) = TX.get() {
+                                    let _ = tx.send(entry.text.clone());
+                                }
+                            }
+                        } else {
+                            let _ = HELD_TRIGGER_VK.compare_exchange(
+                                kb.vkCode,
+                                0,
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        return 1;
+                    }
+                }
+            }
+        }
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    unsafe fn read_clipboard_utf16() -> Option<Vec<u16>> {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let mut out = None;
+        if !handle.is_null() {
+            let ptr = GlobalLock(handle as HGLOBAL) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 1_000_000 {
+                    len += 1;
+                }
+                let mut buf = Vec::with_capacity(len + 1);
+                buf.extend_from_slice(std::slice::from_raw_parts(ptr, len));
+                buf.push(0);
+                out = Some(buf);
+                GlobalUnlock(handle as HGLOBAL);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+
+    unsafe fn write_clipboard_utf16(utf16_nul: &[u16]) -> bool {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let bytes = utf16_nul.len() * std::mem::size_of::<u16>();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if hmem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(utf16_nul.as_ptr(), dst, utf16_nul.len());
+        GlobalUnlock(hmem);
+        let ok = !SetClipboardData(CF_UNICODETEXT, hmem as HANDLE).is_null();
+        CloseClipboard();
+        ok
+    }
+
+    fn send_unicode_text(text: &str) {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let prev = unsafe { read_clipboard_utf16() };
+        let mut utf16: Vec<u16> = text.encode_utf16().collect();
+        utf16.push(0);
+        if !unsafe { write_clipboard_utf16(&utf16) } {
+            tracing::warn!("text_macros: failed to write clipboard");
+            return;
+        }
+        let ctrl_v = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_CONTROL,
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0x56, // 'V'
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0x56,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_CONTROL,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        let sent = unsafe {
+            SendInput(
+                ctrl_v.len() as u32,
+                ctrl_v.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        tracing::info!(sent, "text_macros: Ctrl+V paste sent");
+        if let Some(prev_buf) = prev {
+            std::thread::sleep(std::time::Duration::from_millis(90));
+            let _ = unsafe { write_clipboard_utf16(&prev_buf) };
+        }
+    }
+
+    fn ensure_sender_started() {
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<String>();
+            std::thread::Builder::new()
+                .name("dareu-text-macro-sender".into())
+                .spawn(move || {
+                    while let Ok(text) = rx.recv() {
+                        send_unicode_text(&text);
+                    }
+                })
+                .ok();
+            tx
+        });
+    }
+
+    pub fn ensure_hook_started() {
+        ensure_sender_started();
+        let Ok(mut guard) = HOOK_THREAD_ID.lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+        *guard = Some(0);
+        drop(guard);
+        std::thread::Builder::new()
+            .name("dareu-text-macro-hook".into())
+            .spawn(|| unsafe {
+                let tid = GetCurrentThreadId();
+                let hmod = GetModuleHandleW(std::ptr::null());
+                let hook = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(ll_keyboard_proc),
+                    hmod,
+                    0,
+                );
+                if hook.is_null() {
+                    if let Ok(mut g) = HOOK_THREAD_ID.lock() {
+                        *g = None;
+                    }
+                    tracing::warn!("text_macros: failed to install WH_KEYBOARD_LL hook");
+                    return;
+                }
+                if let Ok(mut g) = HOOK_THREAD_ID.lock() {
+                    *g = Some(tid);
+                }
+                tracing::info!("text_macros: WH_KEYBOARD_LL hook installed");
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                UnhookWindowsHookEx(hook);
+                if let Ok(mut g) = HOOK_THREAD_ID.lock() {
+                    *g = None;
+                }
+                tracing::info!("text_macros: WH_KEYBOARD_LL hook uninstalled");
+            })
+            .ok();
+    }
+
+    pub fn stop_hook() {
+        let tid = HOOK_THREAD_ID
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .unwrap_or(0);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+use win_hook::{ensure_hook_started, stop_hook};
+
+#[cfg(not(target_os = "windows"))]
+fn ensure_hook_started() {}
+
+#[cfg(not(target_os = "windows"))]
+fn stop_hook() {}
