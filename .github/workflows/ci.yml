@@ -176,4 +176,9 @@ jobs:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           echo "$RESULTS"
-          case " $RESULTS " in *" failure "*|*" cancelled "*) exit 1;; esac
+          # Queue timeouts are reported as abandoned, not cancelled. Fail on
+          # any result other than success or skipped so a needed job that
+          # never ran cannot leave this gate green.
+          for result in $RESULTS; do
+            case "$result" in success|skipped) ;; *) exit 1 ;; esac
+          done
