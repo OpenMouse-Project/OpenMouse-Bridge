@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use hidapi::{HidApi, HidDevice};
+use hidapi::HidDevice;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -130,7 +130,7 @@ pub fn set_live_effect(req: DareuLiveEffectRequest) {
 }
 
 fn open_dareu_candidates() -> Vec<(HidDevice, bool)> {
-    let Ok(api) = HidApi::new() else {
+    let Ok(api) = crate::hid::new_api() else {
         return Vec::new();
     };
     let mut wired = Vec::new();
@@ -202,8 +202,15 @@ fn transact_dareu(
     None
 }
 
+pub fn handles_device_id(device_id: &str) -> bool {
+    device_id.eq_ignore_ascii_case("dareu:ek75-pro")
+        || device_id.eq_ignore_ascii_case("dareu:Dareu EK75 PRO")
+        || device_id.eq_ignore_ascii_case("dareu:260d:0046")
+        || device_id.eq_ignore_ascii_case("dareu:260d:0042")
+}
+
 pub fn add_detected_keyboards(mice: &mut Vec<super::DetectedMouse>) {
-    let Ok(api) = HidApi::new() else {
+    let Ok(api) = crate::hid::new_api() else {
         return;
     };
     let mut has_wired = false;

@@ -111,16 +111,17 @@ mod win_hook {
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{HANDLE, HGLOBAL, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+        GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
@@ -147,7 +148,14 @@ mod win_hook {
                 || msg_id == WM_SYSKEYUP)
         {
             let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+            let modifier_held = unsafe {
+                GetAsyncKeyState(VK_CONTROL as i32) < 0
+                    || GetAsyncKeyState(VK_MENU as i32) < 0
+                    || GetAsyncKeyState(VK_LWIN as i32) < 0
+                    || GetAsyncKeyState(VK_RWIN as i32) < 0
+            };
             if (kb.flags & LLKHF_INJECTED) == 0
+                && !modifier_held
                 && let Ok(guard) = state().read()
                 && let Some(entry) = guard
                     .iter()
@@ -174,29 +182,59 @@ mod win_hook {
         unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
     }
 
-    fn read_clipboard_utf16() -> Option<Vec<u16>> {
+    fn backup_clipboard_formats() -> Option<Vec<(u32, Vec<u8>)>> {
+        const MAX_FORMAT_BYTES: usize = 32 * 1024 * 1024;
+        // Skip GDI/handle-backed formats that are not HGLOBAL memory blocks.
+        const SKIP_FORMATS: [u32; 4] = [2, 3, 9, 14];
         unsafe {
             if OpenClipboard(std::ptr::null_mut()) == 0 {
                 return None;
             }
-            let handle = GetClipboardData(CF_UNICODETEXT);
-            let mut out = None;
-            if !handle.is_null() {
-                let ptr = GlobalLock(handle as HGLOBAL) as *const u16;
-                if !ptr.is_null() {
-                    let mut len = 0usize;
-                    while *ptr.add(len) != 0 && len < 1_000_000 {
-                        len += 1;
+            let mut saved = Vec::new();
+            let mut fmt = EnumClipboardFormats(0);
+            while fmt != 0 {
+                if !SKIP_FORMATS.contains(&fmt) && !(0x0200..=0x03FF).contains(&fmt) {
+                    let handle = GetClipboardData(fmt);
+                    if !handle.is_null() {
+                        let size = GlobalSize(handle as HGLOBAL);
+                        if size > 0 && size <= MAX_FORMAT_BYTES {
+                            let ptr = GlobalLock(handle as HGLOBAL) as *const u8;
+                            if !ptr.is_null() {
+                                let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+                                saved.push((fmt, bytes));
+                                GlobalUnlock(handle as HGLOBAL);
+                            }
+                        }
                     }
-                    let mut buf = Vec::with_capacity(len + 1);
-                    buf.extend_from_slice(std::slice::from_raw_parts(ptr, len));
-                    buf.push(0);
-                    out = Some(buf);
-                    GlobalUnlock(handle as HGLOBAL);
                 }
+                fmt = EnumClipboardFormats(fmt);
             }
             CloseClipboard();
-            out
+            Some(saved)
+        }
+    }
+
+    fn restore_clipboard_formats(formats: &[(u32, Vec<u8>)]) -> bool {
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return false;
+            }
+            EmptyClipboard();
+            for (fmt, bytes) in formats {
+                let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+                if hmem.is_null() {
+                    continue;
+                }
+                let dst = GlobalLock(hmem) as *mut u8;
+                if dst.is_null() {
+                    continue;
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                GlobalUnlock(hmem);
+                let _ = SetClipboardData(*fmt, hmem as HANDLE);
+            }
+            CloseClipboard();
+            true
         }
     }
 
@@ -227,13 +265,13 @@ mod win_hook {
 
     fn send_unicode_text(text: &str) {
         std::thread::sleep(std::time::Duration::from_millis(15));
-        let prev = read_clipboard_utf16();
+        let prev = backup_clipboard_formats();
         let mut utf16: Vec<u16> = text.encode_utf16().collect();
         utf16.push(0);
         if !write_clipboard_utf16(&utf16) {
             tracing::warn!("text_macros: failed to write clipboard");
-            if let Some(prev_buf) = prev {
-                let _ = write_clipboard_utf16(&prev_buf);
+            if let Some(prev_formats) = prev {
+                let _ = restore_clipboard_formats(&prev_formats);
             }
             return;
         }
@@ -303,10 +341,10 @@ mod win_hook {
                 "text_macros: SendInput incomplete"
             );
         }
-        if let Some(prev_buf) = prev {
+        if let Some(prev_formats) = prev {
             std::thread::sleep(std::time::Duration::from_millis(90));
             if unsafe { GetClipboardSequenceNumber() } == seq_after_write {
-                let _ = write_clipboard_utf16(&prev_buf);
+                let _ = restore_clipboard_formats(&prev_formats);
             }
         }
     }

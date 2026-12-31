@@ -492,7 +492,7 @@ pub fn read_status(device_id: &str) -> Result<Option<NativeStatus>> {
     if brand.eq_ignore_ascii_case(pulsar::BRAND) {
         return pulsar::read_status();
     }
-    if brand.eq_ignore_ascii_case("dareu") {
+    if dareu_effects::handles_device_id(device_id) {
         return dareu_effects::read_keyboard_status();
     }
     // The Attack Shark R5 Ultra is labelled "Delux" by its vendor id. The node
