@@ -707,14 +707,12 @@ fn execute(step: Step) {
         Step::SideDown(bit) => {
             let mut held = HELD_BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
             if held.press(u16::from(bit)) {
-                drop(held);
                 inject::execute(Step::SideDown(bit));
             }
         }
         Step::SideUp(bit) => {
             let mut held = HELD_BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
             if held.release(u16::from(bit)) {
-                drop(held);
                 inject::execute(Step::SideUp(bit));
             }
         }
