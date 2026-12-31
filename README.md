@@ -276,7 +276,8 @@ The listener binds only to loopback, never to a LAN or public interface.
 The HID WebSocket is active only while the control panel is connected. Bridge
 also reads battery levels every five minutes for devices in saved profiles when
 no native HID client session is active. This requires a supported native battery
-reader; Pulsar currently has no background battery reader. Readings older than
+reader: Pulsar's is native Rust, and other brands use the bundled Node.js
+helper. Readings older than
 twelve minutes are marked as last known rather than live.
 
 Game detection and saved profile switching run independently in the background.
