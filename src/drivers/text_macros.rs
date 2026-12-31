@@ -109,7 +109,7 @@ mod win_hook {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{HANDLE, HGLOBAL, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
         GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
@@ -148,35 +148,36 @@ mod win_hook {
                 || msg_id == WM_SYSKEYUP)
         {
             let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            let modifier_held = unsafe {
-                GetAsyncKeyState(VK_CONTROL as i32) < 0
-                    || GetAsyncKeyState(VK_MENU as i32) < 0
-                    || GetAsyncKeyState(VK_LWIN as i32) < 0
-                    || GetAsyncKeyState(VK_RWIN as i32) < 0
-            };
-            if (kb.flags & LLKHF_INJECTED) == 0
-                && !modifier_held
-                && let Ok(guard) = state().read()
-                && let Some(entry) = guard
-                    .iter()
-                    .find(|m| m.enabled && m.vk == kb.vkCode && !m.text.is_empty())
-            {
-                if msg_id == WM_KEYDOWN || msg_id == WM_SYSKEYDOWN {
+            if (kb.flags & LLKHF_INJECTED) == 0 {
+                if msg_id == WM_KEYUP || msg_id == WM_SYSKEYUP {
+                    if HELD_TRIGGER_VK
+                        .compare_exchange(kb.vkCode, 0, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        return 1;
+                    }
+                    return unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
+                }
+                let modifier_held = unsafe {
+                    GetAsyncKeyState(VK_CONTROL as i32) < 0
+                        || GetAsyncKeyState(VK_MENU as i32) < 0
+                        || GetAsyncKeyState(VK_LWIN as i32) < 0
+                        || GetAsyncKeyState(VK_RWIN as i32) < 0
+                };
+                if !modifier_held
+                    && let Ok(guard) = state().read()
+                    && let Some(entry) = guard
+                        .iter()
+                        .find(|m| m.enabled && m.vk == kb.vkCode && !m.text.is_empty())
+                {
                     if HELD_TRIGGER_VK.swap(kb.vkCode, Ordering::AcqRel) != kb.vkCode {
                         tracing::info!(vk = kb.vkCode, id = %entry.id, "text_macros: trigger matched");
                         if let Some(tx) = TX.get() {
                             let _ = tx.send(entry.text.clone());
                         }
                     }
-                } else {
-                    let _ = HELD_TRIGGER_VK.compare_exchange(
-                        kb.vkCode,
-                        0,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    );
+                    return 1;
                 }
-                return 1;
             }
         }
         unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
@@ -214,9 +215,22 @@ mod win_hook {
         }
     }
 
-    fn restore_clipboard_formats(formats: &[(u32, Vec<u8>)]) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ClipboardWriteStatus {
+        Ok,
+        NotCleared,
+        FailedAfterClear,
+    }
+
+    fn restore_clipboard_formats(formats: &[(u32, Vec<u8>)], expected_seq: Option<u32>) -> bool {
         unsafe {
             if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return false;
+            }
+            if let Some(seq) = expected_seq
+                && GetClipboardSequenceNumber() != seq
+            {
+                CloseClipboard();
                 return false;
             }
             EmptyClipboard();
@@ -227,39 +241,50 @@ mod win_hook {
                 }
                 let dst = GlobalLock(hmem) as *mut u8;
                 if dst.is_null() {
+                    GlobalFree(hmem);
                     continue;
                 }
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
                 GlobalUnlock(hmem);
-                let _ = SetClipboardData(*fmt, hmem as HANDLE);
+                if SetClipboardData(*fmt, hmem as HANDLE).is_null() {
+                    GlobalFree(hmem);
+                }
             }
             CloseClipboard();
             true
         }
     }
 
-    fn write_clipboard_utf16(utf16_nul: &[u16]) -> bool {
+    fn write_clipboard_utf16(utf16_nul: &[u16]) -> ClipboardWriteStatus {
         unsafe {
             if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return false;
+                return ClipboardWriteStatus::NotCleared;
             }
-            EmptyClipboard();
             let bytes = std::mem::size_of_val(utf16_nul);
             let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
             if hmem.is_null() {
                 CloseClipboard();
-                return false;
+                return ClipboardWriteStatus::NotCleared;
             }
             let dst = GlobalLock(hmem) as *mut u16;
             if dst.is_null() {
+                GlobalFree(hmem);
                 CloseClipboard();
-                return false;
+                return ClipboardWriteStatus::NotCleared;
             }
             std::ptr::copy_nonoverlapping(utf16_nul.as_ptr(), dst, utf16_nul.len());
             GlobalUnlock(hmem);
+            EmptyClipboard();
             let ok = !SetClipboardData(CF_UNICODETEXT, hmem as HANDLE).is_null();
+            if !ok {
+                GlobalFree(hmem);
+            }
             CloseClipboard();
-            ok
+            if ok {
+                ClipboardWriteStatus::Ok
+            } else {
+                ClipboardWriteStatus::FailedAfterClear
+            }
         }
     }
 
@@ -268,12 +293,19 @@ mod win_hook {
         let prev = backup_clipboard_formats();
         let mut utf16: Vec<u16> = text.encode_utf16().collect();
         utf16.push(0);
-        if !write_clipboard_utf16(&utf16) {
-            tracing::warn!("text_macros: failed to write clipboard");
-            if let Some(prev_formats) = prev {
-                let _ = restore_clipboard_formats(&prev_formats);
+        match write_clipboard_utf16(&utf16) {
+            ClipboardWriteStatus::Ok => {}
+            ClipboardWriteStatus::NotCleared => {
+                tracing::warn!("text_macros: failed to open/prepare clipboard");
+                return;
             }
-            return;
+            ClipboardWriteStatus::FailedAfterClear => {
+                tracing::warn!("text_macros: failed to write clipboard after clear");
+                if let Some(prev_formats) = prev {
+                    let _ = restore_clipboard_formats(&prev_formats, None);
+                }
+                return;
+            }
         }
         let seq_after_write = unsafe { GetClipboardSequenceNumber() };
         let ctrl_v = [
@@ -343,9 +375,7 @@ mod win_hook {
         }
         if let Some(prev_formats) = prev {
             std::thread::sleep(std::time::Duration::from_millis(90));
-            if unsafe { GetClipboardSequenceNumber() } == seq_after_write {
-                let _ = restore_clipboard_formats(&prev_formats);
-            }
+            let _ = restore_clipboard_formats(&prev_formats, Some(seq_after_write));
         }
     }
 
