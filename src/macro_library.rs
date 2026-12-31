@@ -34,6 +34,7 @@ pub struct MacroPayload {
 #[derive(Debug, PartialEq, Serialize)]
 pub struct SharedList {
     list: String,
+    clicks: bool,
     macros: Vec<Entry>,
 }
 
@@ -106,9 +107,12 @@ fn check_payload(payload: &MacroPayload) -> Result<()> {
     }
     for step in parts.into_iter().flatten() {
         if !(1..=20).contains(&step.key.len())
-            || !step.key.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            || !step
+                .key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b' ')
         {
-            return invalid("a macro key must be 1 to 20 letters or digits");
+            return invalid("a macro key must be 1 to 20 letters, digits or spaces");
         }
         if step.delay > MAX_DELAY_MS {
             return invalid("a macro delay can be at most 60000 ms");
@@ -124,6 +128,7 @@ pub fn list(path: &Path) -> Result<SharedList> {
     }
     Ok(SharedList {
         list: contents.list.unwrap_or_default(),
+        clicks: true,
         macros: contents.macros,
     })
 }
@@ -253,6 +258,7 @@ mod tests {
             json!({"list": fresh.list, "macros": [expected], "used": {}, "last_id": 1})
         );
         let expected = SharedList {
+            clicks: true,
             macros: vec![stored],
             ..fresh
         };
@@ -339,6 +345,21 @@ mod tests {
             }
             assert_eq!(fs::read_to_string(&file.0).unwrap(), broken);
         }
+    }
+
+    #[test]
+    fn a_macro_with_mouse_clicks_is_stored_under_the_names_desktop_uses() {
+        let file = TempFile::empty();
+        let clicks: MacroPayload = serde_json::from_value(json!({
+            "name": "Clicks",
+            "mode": "once",
+            "steps": [{"key": "Mouse Left", "down": true, "delay": 20}, {"key": "Mouse Left", "down": false, "delay": 0}],
+        }))
+        .unwrap();
+        put(&file.0, "a", &clicks).unwrap();
+        let shared = list(&file.0).unwrap();
+        assert!(shared.clicks);
+        assert_eq!(shared.macros[0]["steps"][0]["key"], "Mouse Left");
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{Context, Result};
 
-use super::{Action, BACK, HeldKeys, KeyAction, Step, keymap};
+use super::{Action, HeldKeys, KeyAction, Step, keymap};
 
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
@@ -24,7 +24,6 @@ const EV_REL: u16 = 0x02;
 const REL_X: u16 = 0x00;
 const REL_Y: u16 = 0x01;
 const BTN_LEFT: u16 = 0x110;
-const BTN_SIDE: u16 = 0x113;
 const BTN_EXTRA: u16 = 0x114;
 const BUS_VIRTUAL: u16 = 0x06;
 /// Keyboard codes the keymap can produce all sit below this.
@@ -52,6 +51,7 @@ struct Devices {
     mouse: File,
     /// The keys held down, counted, so a modifier two buttons share is not let go early.
     held: HeldKeys,
+    mouse_was_last: bool,
 }
 
 /// Made on first use and kept until Bridge exits; closing the files removes the devices.
@@ -79,13 +79,14 @@ fn create() -> Result<Devices> {
     let mouse = device(
         "OpenMouse Bridge mouse",
         &[REL_X, REL_Y],
-        [BTN_LEFT, BTN_SIDE, BTN_EXTRA],
+        BTN_LEFT..=BTN_EXTRA,
     )?;
     thread::sleep(Duration::from_millis(200));
     Ok(Devices {
         keyboard,
         mouse,
         held: HeldKeys::new(),
+        mouse_was_last: false,
     })
 }
 
@@ -139,6 +140,11 @@ pub fn execute(step: Step) {
     let Some(devices) = devices.as_mut() else {
         return;
     };
+    let mouse = matches!(step, Step::SideDown(_) | Step::SideUp(_));
+    if devices.mouse_was_last != mouse {
+        devices.mouse_was_last = mouse;
+        thread::sleep(Duration::from_millis(5));
+    }
     match step {
         Step::Down(action) => press(devices, action, true),
         Step::Up(action) => press(devices, action, false),
@@ -148,7 +154,7 @@ pub fn execute(step: Step) {
 }
 
 fn side(bit: u8) -> u16 {
-    if bit == BACK { BTN_SIDE } else { BTN_EXTRA }
+    (BTN_LEFT + bit.trailing_zeros() as u16).min(BTN_EXTRA)
 }
 
 /// Modifiers go down before the key and come up after it.

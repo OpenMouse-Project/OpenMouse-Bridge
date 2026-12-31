@@ -34,6 +34,7 @@ pub const BACK: u8 = 0x08;
 pub const FRONT: u8 = 0x10;
 /// The only buttons a Host mode mouse stops sending as normal clicks.
 const SIDE_BUTTONS: [u8; 2] = [BACK, FRONT];
+const FIRST_CLICK: u16 = 0x0901;
 
 /// How long the helper gets to stop the events and restore the mouse's mode: it
 /// allows itself three seconds for each of the two, then closes the mouse.
@@ -63,7 +64,7 @@ pub enum Action {
 pub enum Step {
     Down(Action),
     Up(Action),
-    /// Press the side button's normal click: `BACK` is Back, `FRONT` is Forward.
+    /// Press a mouse button by its report bit: `BACK` is Back, `FRONT` is Forward.
     SideDown(u8),
     SideUp(u8),
 }
@@ -209,8 +210,17 @@ impl HeldKeys {
 
 /// Whether Bridge can press the key on this system. A Mac has no key for Print
 /// Screen, Scroll Lock, Pause or F21 to F24, which the other systems do.
-pub(crate) fn can_press_alone(usage: u8) -> bool {
+fn can_press_alone(usage: u8) -> bool {
     modifier_bit(usage).is_some() || can_press(usage)
+}
+
+pub(crate) fn can_play(usage: u16) -> bool {
+    click_bit(usage).is_some() || u8::try_from(usage).is_ok_and(can_press_alone)
+}
+
+fn click_bit(usage: u16) -> Option<u8> {
+    let index = usage.checked_sub(FIRST_CLICK)?;
+    (index < 5).then(|| 1 << index)
 }
 
 fn modifier_bit(usage: u8) -> Option<u8> {
@@ -218,14 +228,25 @@ fn modifier_bit(usage: u8) -> Option<u8> {
 }
 
 fn send_key(event: player::KeyEvent) {
-    let action = Action::Key(match modifier_bit(event.usage) {
+    if let Some(bit) = click_bit(event.usage) {
+        execute(if event.down {
+            Step::SideDown(bit)
+        } else {
+            Step::SideUp(bit)
+        });
+        return;
+    }
+    let Ok(usage) = u8::try_from(event.usage) else {
+        return;
+    };
+    let action = Action::Key(match modifier_bit(usage) {
         Some(bit) => KeyAction {
             usage: 0,
             modifiers: bit,
             position: true,
         },
         None => KeyAction {
-            usage: event.usage,
+            usage,
             modifiers: 0,
             position: true,
         },
@@ -677,8 +698,26 @@ mod inject {
     }
 }
 
+/// How many active macros and physical clicks hold each mouse button.
+/// A shared button goes down once and comes up only with the last owner.
+static HELD_BUTTONS: Mutex<HeldKeys> = Mutex::new(HeldKeys::new());
+
 fn execute(step: Step) {
-    inject::execute(step);
+    match step {
+        Step::SideDown(bit) => {
+            let mut held = HELD_BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
+            if held.press(u16::from(bit)) {
+                inject::execute(Step::SideDown(bit));
+            }
+        }
+        Step::SideUp(bit) => {
+            let mut held = HELD_BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
+            if held.release(u16::from(bit)) {
+                inject::execute(Step::SideUp(bit));
+            }
+        }
+        step => inject::execute(step),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -691,13 +730,15 @@ mod inject {
 
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_XDOWN,
-        MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput,
+        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW,
+        SendInput,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 
     use super::{
-        Action, BACK, HeldKeys, KeyAction, Step, media_virtual_key, modifier_keys, scan_code,
+        Action, HeldKeys, KeyAction, Step, media_virtual_key, modifier_keys, scan_code,
         virtual_key, windows_key,
     };
 
@@ -817,7 +858,13 @@ mod inject {
     }
 
     fn side(bit: u8, down: bool) {
-        let button = if bit == BACK { XBUTTON1 } else { XBUTTON2 };
+        let (press, release, button) = match bit.trailing_zeros() {
+            0 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+            1 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+            2 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+            3 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1),
+            _ => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2),
+        };
         send(&[INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -825,11 +872,7 @@ mod inject {
                     dx: 0,
                     dy: 0,
                     mouseData: u32::from(button),
-                    dwFlags: if down {
-                        MOUSEEVENTF_XDOWN
-                    } else {
-                        MOUSEEVENTF_XUP
-                    },
+                    dwFlags: if down { press } else { release },
                     time: 0,
                     dwExtraInfo: 0,
                 },

@@ -625,7 +625,7 @@ mod tests {
             send(Method::GET, "/v1/macros", "").await,
             (
                 StatusCode::OK,
-                serde_json::json!({"list": fresh["list"], "macros": [stored]})
+                serde_json::json!({"list": fresh["list"], "clicks": true, "macros": [stored]})
             )
         );
         for (uri, body) in [
