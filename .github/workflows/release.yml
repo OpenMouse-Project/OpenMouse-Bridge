@@ -84,14 +84,14 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item assets/fonts/DM-Sans-OFL.txt DM-Sans-OFL.txt
-          Compress-Archive -Path target/release/openmouse-bridge.exe,README.md,DM-Sans-OFL.txt,native-hid -DestinationPath openmouse-bridge-windows-x64-full.zip
+          Compress-Archive -Path target/release/openmouse-bridge.exe,README.md,DM-Sans-OFL.txt,LICENSE,native-hid -DestinationPath openmouse-bridge-windows-x64-full.zip
           (Get-FileHash openmouse-bridge-windows-x64-full.zip -Algorithm SHA256).Hash.ToLower() + "  openmouse-bridge-windows-x64-full.zip" | Set-Content openmouse-bridge-windows-x64-full.zip.sha256
           # Small bridge archive under the original name for the older updaters
           # (they cannot open archives over 16 MiB); see
           # packaging/bridge/build-bridge-package.sh.
           $stage = Join-Path $env:RUNNER_TEMP "bridge-package"
           New-Item -ItemType Directory -Force -Path "$stage/native-hid/node", "$stage/native-hid/node_modules/node-hid", "$stage/native-hid/node_modules/@openmouse/protocol", "$stage/native-hid/node_modules/@openmouse/keyboard-protocol" | Out-Null
-          Copy-Item target/release/openmouse-bridge.exe, README.md, DM-Sans-OFL.txt $stage
+          Copy-Item target/release/openmouse-bridge.exe, README.md, DM-Sans-OFL.txt, LICENSE $stage
           Copy-Item native-hid/package.json "$stage/native-hid/"
           Copy-Item native-hid/src "$stage/native-hid/src" -Recurse
           Copy-Item native-hid/node_modules/node-hid/package.json "$stage/native-hid/node_modules/node-hid/"
@@ -189,7 +189,7 @@ jobs:
             -output openmouse-bridge
           chmod +x openmouse-bridge
           cp assets/fonts/DM-Sans-OFL.txt ./DM-Sans-OFL.txt
-          zip -r openmouse-bridge-macos-universal-full.zip openmouse-bridge README.md DM-Sans-OFL.txt native-hid
+          zip -r openmouse-bridge-macos-universal-full.zip openmouse-bridge README.md DM-Sans-OFL.txt LICENSE native-hid
           shasum -a 256 openmouse-bridge-macos-universal-full.zip > openmouse-bridge-macos-universal-full.zip.sha256
           # Small bridge archive under the original name for the older updaters.
           packaging/bridge/build-bridge-package.sh openmouse-bridge openmouse-bridge-macos-universal.zip
@@ -300,7 +300,7 @@ jobs:
           chmod +x openmouse-bridge
           cp assets/openmouse-app-icon.png ./openmouse-app-icon.png
           cp assets/fonts/DM-Sans-OFL.txt ./DM-Sans-OFL.txt
-          zip -r openmouse-bridge-linux-x64-full.zip openmouse-bridge openmouse-app-icon.png README.md DM-Sans-OFL.txt native-hid
+          zip -r openmouse-bridge-linux-x64-full.zip openmouse-bridge openmouse-app-icon.png README.md DM-Sans-OFL.txt LICENSE native-hid
           sha256sum openmouse-bridge-linux-x64-full.zip > openmouse-bridge-linux-x64-full.zip.sha256
           # Small bridge archive under the original name for the older updaters.
           packaging/bridge/build-bridge-package.sh openmouse-bridge openmouse-bridge-linux-x64.zip openmouse-app-icon.png
@@ -315,7 +315,7 @@ jobs:
           # Bridge finds native-hid next to its executable, so they sit together.
           install -Dm755 target/release/openmouse-bridge "$appdir/usr/bin/openmouse-bridge"
           cp -R native-hid "$appdir/usr/bin/native-hid"
-          cp assets/fonts/DM-Sans-OFL.txt README.md "$appdir/usr/bin/"
+          cp assets/fonts/DM-Sans-OFL.txt README.md LICENSE "$appdir/usr/bin/"
           cp assets/openmouse-app-icon.png "$appdir/io.openmouse.bridge.png"
           cp assets/openmouse-app-icon.png "$appdir/.DirIcon"
           install -Dm644 packaging/linux/io.openmouse.bridge.appdata.xml \
@@ -367,6 +367,7 @@ jobs:
           test -x squashfs-root/usr/bin/native-hid/node/bin/node
           test -f squashfs-root/usr/bin/native-hid/src/apply.mjs
           test -f squashfs-root/usr/bin/DM-Sans-OFL.txt
+          test -f squashfs-root/usr/bin/LICENSE
           test -f squashfs-root/usr/share/metainfo/io.openmouse.bridge.appdata.xml
           test -f squashfs-root/usr/share/applications/io.openmouse.bridge.desktop
           # Every shared library the binary needs must resolve on this machine.

@@ -29,6 +29,6 @@
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSHumanReadableCopyright</key>
-  <string>MIT License</string>
+  <string>Licensed under GNU AGPL-3.0-or-later</string>
 </dict>
 </plist>
