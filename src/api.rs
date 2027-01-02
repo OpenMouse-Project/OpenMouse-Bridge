@@ -102,6 +102,18 @@ pub fn router(service: BridgeService, origins: &[String]) -> Router {
         .route("/v1/battery/{device_id}", delete(forget_battery))
         .route("/v1/autostart", put(set_autostart))
         .route("/v1/panel", put(show_panel))
+        .route(
+            "/v1/dareu/live-effect",
+            get(get_dareu_live_effect).put(set_dareu_live_effect),
+        )
+        .route(
+            "/v1/dareu/text-macros",
+            get({
+                let _ = crate::drivers::text_macros::list_text_macros();
+                get_dareu_text_macros
+            })
+            .put(set_dareu_text_macros),
+        )
         .merge(hid_route)
         .layer(SetResponseHeaderLayer::if_not_present(
             axum::http::HeaderName::from_static("access-control-allow-private-network"),
@@ -201,6 +213,30 @@ async fn status(State(service): State<BridgeService>) -> Json<crate::service::Br
 async fn show_panel(State(service): State<BridgeService>) -> Json<ApiResult> {
     service.request_show_panel();
     Json(ApiResult { ok: true })
+}
+
+async fn get_dareu_live_effect() -> Json<crate::drivers::dareu_effects::DareuLiveEffectRequest> {
+    Json(crate::drivers::dareu_effects::current_live_effect())
+}
+
+async fn set_dareu_live_effect(
+    Json(payload): Json<crate::drivers::dareu_effects::DareuLiveEffectRequest>,
+) -> Json<ApiResult> {
+    crate::drivers::dareu_effects::set_live_effect(payload);
+    Json(ApiResult { ok: true })
+}
+
+async fn get_dareu_text_macros() -> Json<crate::drivers::text_macros::TextMacroListPayload> {
+    Json(crate::drivers::text_macros::list_text_macros())
+}
+
+async fn set_dareu_text_macros(
+    Json(payload): Json<crate::drivers::text_macros::TextMacroListPayload>,
+) -> Result<Json<crate::drivers::text_macros::TextMacroListPayload>, (axum::http::StatusCode, String)>
+{
+    crate::drivers::text_macros::set_text_macros(payload)
+        .map(Json)
+        .map_err(|err| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, err))
 }
 
 async fn handshake(State(service): State<BridgeService>) -> Json<ApiResult> {
