@@ -691,6 +691,43 @@ fn render_frame(
                         (bb.clamp(0.0, 255.0) * bright).round() as u8,
                     ]
                 }
+                "ocean" => {
+                    let swell = ((cf * 0.45 - t * 2.3 + (rf * 0.55).sin() * 1.1).sin() + 1.0) * 0.5;
+                    let crest = (swell - 0.65).max(0.0) / 0.35;
+                    let r_val = (0.0 + crest * 145.0) * bright;
+                    let g_val = (65.0 + swell * 145.0 + crest * 45.0) * bright;
+                    let b_val = (155.0 + swell * 100.0) * bright;
+                    [
+                        r_val.clamp(0.0, 255.0).round() as u8,
+                        g_val.clamp(0.0, 255.0).round() as u8,
+                        b_val.clamp(0.0, 255.0).round() as u8,
+                    ]
+                }
+                "sunset" => {
+                    let horizon = rf / 5.0;
+                    let shimmer = ((cf * 0.35 + t * 1.4).sin() + 1.0) * 0.5;
+                    let r_val = (120.0 + horizon * 135.0) * bright;
+                    let g_val = (22.0 + horizon * 115.0 + shimmer * 35.0) * bright;
+                    let b_val = (155.0 * (1.0 - horizon) + shimmer * 40.0) * bright;
+                    [
+                        r_val.clamp(0.0, 255.0).round() as u8,
+                        g_val.clamp(0.0, 255.0).round() as u8,
+                        b_val.clamp(0.0, 255.0).round() as u8,
+                    ]
+                }
+                "disco" => {
+                    let beat = (t * 3.2).floor();
+                    let pulse = 0.35 + 0.65 * (1.0 - ((t * 3.2) % 1.0)).powf(1.5);
+                    let hue = (((c as f64 * 53.0 + r as f64 * 97.0 + beat * 137.0) % 360.0)
+                        + 360.0)
+                        % 360.0;
+                    let [dr, dg, db] = hsl_to_rgb(hue);
+                    [
+                        (dr as f64 * pulse * bright).round() as u8,
+                        (dg as f64 * pulse * bright).round() as u8,
+                        (db as f64 * pulse * bright).round() as u8,
+                    ]
+                }
                 _ => [0, 0, 0],
             };
             out[r][3 * c] = rich_channel(cr as f64, 0.82);
