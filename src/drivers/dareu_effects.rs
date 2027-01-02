@@ -403,8 +403,8 @@ fn hsl_to_rgb(hue_deg: f64) -> [u8; 3] {
 
 fn rich_channel(v: f64, scale: f64) -> u8 {
     let norm = (v / 255.0).clamp(0.0, 1.0);
-    // Slight lift keeps G/B vivid while taming Red's higher LED efficiency
-    (norm.powf(0.92) * 255.0 * scale).round() as u8
+    // Contrast gamma (>1.0) deepens mid-tones so LEDs stay vivid in bright rooms
+    (norm.powf(1.18) * 255.0 * scale).round() as u8
 }
 
 fn render_frame(
