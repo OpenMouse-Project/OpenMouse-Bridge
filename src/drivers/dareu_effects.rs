@@ -629,66 +629,58 @@ fn render_frame(
                         }
                     }
                 }
-                "mario" => {
-                    // Smooth sub-pixel Super Mario scene:
-                    // Row 5: lush green grass; Row 0: drifting white clouds; Smooth parabolic jump + glowing coin
-                    let cycle = t * 0.75;
-                    let phase = cycle % 1.0;
-                    let mario_x = phase * 15.0;
-                    let jump_phase = (phase * 3.0) % 1.0; // 3 smooth jumps per pass
-                    let jump_h = (jump_phase * std::f64::consts::PI).sin().max(0.0) * 1.8;
-                    let mario_y = 4.0 - jump_h;
-
-                    // Distance from Mario's head & body (sub-pixel anti-aliased)
-                    let dx = (cf - mario_x).abs();
-                    let body_w =
-                        (1.0 - dx / 1.35).max(0.0) * (1.0 - (rf - mario_y).abs() / 1.1).max(0.0);
-                    let cap_w = (1.0 - dx / 1.25).max(0.0)
-                        * (1.0 - (rf - (mario_y - 1.0)).abs() / 1.0).max(0.0);
-
-                    // Scrolling gold coins at row 2 (col 4 and 10)
-                    let coin1 = (1.0 - (cf - 4.0).abs() / 1.1).max(0.0)
-                        * (1.0 - (rf - 1.5).abs() / 1.1).max(0.0);
-                    let coin2 = (1.0 - (cf - 10.0).abs() / 1.1).max(0.0)
-                        * (1.0 - (rf - 1.5).abs() / 1.1).max(0.0);
-                    let coin_glow = (coin1 + coin2).min(1.0) * (0.65 + 0.35 * (t * 5.0).sin());
-
-                    // Drifting white clouds on row 0
-                    let cloud_x = ((t * 1.2) % 18.0) - 2.0;
-                    let cloud_w = if r == 0 {
-                        (1.0 - (cf - cloud_x).abs() / 2.2).max(0.0) * 0.75
+                "meteor" => {
+                    // Diagonal shooting meteors with bright cyan-white heads and deep blue-violet tails
+                    let diag = cf + rf * 1.4;
+                    let phase = ((diag - t * 9.5) % 9.0 + 9.0) % 9.0;
+                    let head = (1.0 - (phase / 1.1)).max(0.0);
+                    let tail = if phase < 4.5 {
+                        (1.0 - phase / 4.5).powf(1.8)
                     } else {
                         0.0
                     };
-
-                    // Base sky & lush green ground
-                    let mut rr = 0.0;
-                    let mut gg = if r == 5 { 185.0 } else { 85.0 };
-                    let mut bb = if r == 5 { 30.0 } else { 235.0 };
-
-                    // Blend drifting cloud
-                    rr = rr * (1.0 - cloud_w) + 235.0 * cloud_w;
-                    gg = gg * (1.0 - cloud_w) + 245.0 * cloud_w;
-                    bb = bb * (1.0 - cloud_w) + 255.0 * cloud_w;
-
-                    // Blend gold coins
-                    rr = rr * (1.0 - coin_glow) + 255.0 * coin_glow;
-                    gg = gg * (1.0 - coin_glow) + 205.0 * coin_glow;
-                    bb = bb * (1.0 - coin_glow) + 0.0 * coin_glow;
-
-                    // Blend Mario (blue overalls + red cap)
-                    rr = rr * (1.0 - body_w) + 25.0 * body_w;
-                    gg = gg * (1.0 - body_w) + 95.0 * body_w;
-                    bb = bb * (1.0 - body_w) + 255.0 * body_w;
-
-                    rr = rr * (1.0 - cap_w) + 255.0 * cap_w;
-                    gg = gg * (1.0 - cap_w) + 20.0 * cap_w;
-                    bb = bb * (1.0 - cap_w) + 20.0 * cap_w;
-
+                    let rr = (tail * 90.0 + head * 165.0) * bright;
+                    let gg = (tail * 170.0 + head * 85.0) * bright;
+                    let bb = (tail * 255.0 + head * 255.0).min(255.0) * bright;
                     [
-                        (rr.clamp(0.0, 255.0) * bright).round() as u8,
-                        (gg.clamp(0.0, 255.0) * bright).round() as u8,
-                        (bb.clamp(0.0, 255.0) * bright).round() as u8,
+                        rr.clamp(0.0, 255.0).round() as u8,
+                        gg.clamp(0.0, 255.0).round() as u8,
+                        bb.clamp(0.0, 255.0).round() as u8,
+                    ]
+                }
+                "volcano" => {
+                    // High-contrast molten lava veins pulsing over dark obsidian-red
+                    let v1 = (cf * 0.65 + t * 1.1 + (rf * 0.9 - t * 0.8).sin()).sin();
+                    let v2 = (rf * 1.2 - t * 1.4 + (cf * 0.5).cos()).cos();
+                    let heat = ((v1 * v2 + 1.0) * 0.5).powf(1.9);
+                    let rr = (35.0 + heat * 220.0) * bright;
+                    let gg = (heat.powf(1.7) * 145.0) * bright;
+                    [
+                        rr.clamp(0.0, 255.0).round() as u8,
+                        gg.clamp(0.0, 255.0).round() as u8,
+                        0,
+                    ]
+                }
+                "neon_matrix" => {
+                    // High-contrast dual-tone neon green & electric cyan data streams
+                    let col_speed = 3.5 + ((c * 37) % 5) as f64 * 0.7;
+                    let col_offset = ((c * 73) % 11) as f64;
+                    let stream = ((rf - (t * col_speed + col_offset)) % 7.5 + 7.5) % 7.5;
+                    let head = (1.0 - stream / 1.1).max(0.0);
+                    let tail = if stream < 4.2 {
+                        (1.0 - stream / 4.2).powf(1.6)
+                    } else {
+                        0.0
+                    };
+                    let rr = (head * 130.0) * bright;
+                    let gg = (tail * 255.0) * bright;
+                    let bb = (tail * (if c % 2 == 0 { 160.0 } else { 40.0 }) + head * 180.0)
+                        .min(255.0)
+                        * bright;
+                    [
+                        rr.clamp(0.0, 255.0).round() as u8,
+                        gg.clamp(0.0, 255.0).round() as u8,
+                        bb.clamp(0.0, 255.0).round() as u8,
                     ]
                 }
                 "ocean" => {
